@@ -19,13 +19,14 @@ from PySide6.QtWidgets import (
 
 from .command import ALL_OUTPUTS, DEFAULT_TEMP_DIR, JobSettings
 from .widgets import PathEdit, Section, SliderSpin, combo, select
+from corridorkey.display_mapping import PRESET_OPTIONS
 
 OUTPUT_LABELS = {"alpha": "Alpha matte", "fg": "Foreground",
                  "cutout": "Cutout (RGBA)", "checker": "Checker preview"}
 OUTPUT_TIPS = {
     "alpha": "The predicted matte.",
-    "fg": "The predicted foreground colour, before despill.",
-    "cutout": "Foreground with alpha: ProRes 4444 .mov, or RGBA EXR. Despilled.",
+    "fg": "Processed foreground RGB with the selected despill; same RGB as Cutout, without alpha.",
+    "cutout": "The same foreground RGB plus straight alpha: ProRes 4444 .mov or RGBA EXR.",
     "checker": "Foreground over a checkerboard with despill, for review.",
 }
 WINDOWS = [("80 / 40 · max continuity", "80/40"), ("48 / 24", "48/24"), ("24 / 12", "24/12"),
@@ -45,7 +46,7 @@ class SettingsPanel(QScrollArea):
         column = QVBoxLayout(body)
         column.setContentsMargins(0, 0, 6, 0)
         column.setSpacing(0)
-        for section in (self._outputs_group(), self._hints_group(), self._memory_group(),
+        for section in (self._outputs_group(), self._preview_group(), self._hints_group(), self._memory_group(),
                         self._frames_group(), self._color_group(), self._range_group(),
                         self._folder_group()):
             column.addWidget(section)
@@ -73,19 +74,25 @@ class SettingsPanel(QScrollArea):
             self.outputs[key] = check
             grid.addWidget(check, i // 2, i % 2)
         form.addRow(grid)
-        self.format = combo([("Preview video", "video"), ("EXR sequence · HDR", "exr")])
-        self.format.setToolTip("Preview video is display-referred and clipped to 0–1.\n"
-                               "EXR keeps unclamped scene-linear values.")
+        self.format = combo([("ProRes 4444 · MOV", "prores"),
+                             ("EXR sequence · HDR", "exr"),
+                             ("H.264 · ProRes 4444 cutout", "video")])
+        self.preview_format = combo([("H.264 · MP4", "video"),
+                                     ("Same as result", "match")])
+        self.preview_format.setToolTip("Format of the checkerboard preview only. "
+                                       "MP4 can be saved alongside an EXR or ProRes result.")
         self.exr_dtype = combo([("Half float", "half"), ("Full float", "float")])
-        self.cutout_colour = combo([("Straight sRGB", "srgb"), ("Straight linear", "linear")])
-        self.cutout_colour.setToolTip("Colour space of the cutout video. EXR is always linear.")
+        self.cutout_colour = combo([("sRGB", "srgb"), ("Linear", "linear")])
+        self.cutout_colour.setToolTip("Encoding shared by working-RGB Foreground and Cutout videos. Alpha stays straight and linear. "
+                                      "Camera/source RGB uses its own colour encoding.")
         self.despill = SliderSpin()
-        self.despill.setToolTip("0 = no despill, 1 = full. Applies to cutout and checker.")
-        form.addRow("Format", self.format)
+        self.despill.setToolTip("0 = no despill, 1 = full. Applies equally to Foreground, Cutout and Checker in processed modes.")
+        form.addRow("Result format", self.format)
+        form.addRow("Checker preview", self.preview_format)
         form.addRow("EXR type", self.exr_dtype)
-        form.addRow("Cutout colour", self.cutout_colour)
+        form.addRow("Video RGB encoding", self.cutout_colour)
         form.addRow("Despill", self.despill)
-        for widget in (self.format, self.exr_dtype, self.cutout_colour):
+        for widget in (self.format, self.preview_format, self.exr_dtype, self.cutout_colour):
             widget.currentIndexChanged.connect(self._on_change)
         self.despill.valueChanged.connect(self._on_change)
         return box
@@ -165,7 +172,8 @@ class SettingsPanel(QScrollArea):
         ])
         self.color_output.setToolTip("Working output uses Rec.709 primaries (linear EXR, sRGB video). "
                                      "Camera-profile output uses the selected camera log/gamut in EXR and video. "
-                                     "Original RGB bypasses despill and automatically switches to float EXR.")
+                                     "Original RGB bypasses despill. Float EXR preserves source values; "
+                                     "video clips/quantizes them and uses lossy compression.")
         self.input_range = combo([("Auto from metadata", "auto"),
                                   ("Full range", "full"), ("Legal / video range", "legal")])
         self.input_range.setToolTip("Override the video code-value range when metadata is wrong.")
@@ -178,6 +186,28 @@ class SettingsPanel(QScrollArea):
         form.addRow(self.color_warning)
         self.color_output.currentIndexChanged.connect(self._on_change)
         self.input_range.currentIndexChanged.connect(self._on_change)
+        return box
+
+    def _preview_group(self) -> Section:
+        box = Section("Display mapping")
+        self.display_mapping = combo(PRESET_OPTIONS)
+        self.display_mapping.setToolTip(
+            "Original OpenDRT 1.1.0 Look presets, 100-nit SDR display. "
+            "Base has minimal preferential adjustments. Other looks retain the upstream "
+            "tone, hue and white-point choices. Choose the export scope below.")
+        self.mapping_output = combo([
+            ("SDR video + checker", "sdr"),
+            ("Preview only", "off"),
+        ])
+        note = QLabel("Display mapping affects previews and optional video outputs only. "
+                      "EXR remains scene-linear HDR, or uses the selected camera/source encoding.")
+        note.setObjectName("subtle")
+        note.setWordWrap(True)
+        box.form.addRow("Preset", self.display_mapping)
+        box.form.addRow("Apply to output", self.mapping_output)
+        box.form.addRow(note)
+        self.display_mapping.currentIndexChanged.connect(self._on_change)
+        self.mapping_output.currentIndexChanged.connect(self._on_change)
         return box
 
     def _range_group(self) -> Section:
@@ -213,12 +243,14 @@ class SettingsPanel(QScrollArea):
         custom_folder = self.out_mode.currentData() == "custom"
         return JobSettings(
             outputs=[key for key in ALL_OUTPUTS if self.outputs[key].isChecked()],
-            output_format=("exr" if self.color_output.currentData() == "source_rgb"
-                           else self.format.currentData()),
+            output_format=self.format.currentData(),
+            preview_format=self.preview_format.currentData(),
             exr_dtype=self.exr_dtype.currentData(),
             cutout_linear=self.cutout_colour.currentData() == "linear",
             color_output=self.color_output.currentData(),
             input_range=self.input_range.currentData(),
+            display_mapping=self.display_mapping.currentData(),
+            mapping_output=self.mapping_output.currentData(),
             despill_strength=round(self.despill.value(), 3),
             hint_quality=round(self.hint_quality.value(), 3),
             carry_hint=self.carry.isChecked(),
@@ -242,10 +274,13 @@ class SettingsPanel(QScrollArea):
         if not any(check.isChecked() for check in self.outputs.values()):
             self.outputs["alpha"].setChecked(True)
         select(self.format, s.output_format)
+        select(self.preview_format, s.preview_format)
         select(self.exr_dtype, s.exr_dtype)
         select(self.cutout_colour, "linear" if s.cutout_linear else "srgb")
         select(self.color_output, s.color_output)
         select(self.input_range, s.input_range)
+        select(self.display_mapping, s.display_mapping)
+        select(self.mapping_output, s.mapping_output)
         self.despill.setValue(s.despill_strength)
         self.hint_quality.setValue(s.hint_quality)
         self.carry.setChecked(s.carry_hint)
@@ -266,10 +301,6 @@ class SettingsPanel(QScrollArea):
         select(self.out_mode, "custom" if s.output_parent else "beside")
         self.out_parent.setText(s.output_parent)
         self._loading = False
-        if self.color_output.currentData() == "source_rgb":
-            self.format.blockSignals(True)
-            select(self.format, "exr")
-            self.format.blockSignals(False)
         self._sync_enabled()
 
     def set_sequence_source(self, is_sequence: bool | None) -> None:
@@ -280,18 +311,13 @@ class SettingsPanel(QScrollArea):
     def set_camera_profile_selected(self, selected: bool, video: bool = True) -> None:
         self._camera_profile_selected = selected
         self._camera_profile_video_selected = video
-        if not selected and self.input_range.currentData() != "auto":
-            select(self.input_range, "auto")
-            self._on_change()
+        # Selection only controls editability. Keep the shared range setting
+        # for other camera clips, including when a saved queue has no selection.
         self._sync_enabled()
 
     def _on_change(self) -> None:
         if self._loading:
             return
-        if self.color_output.currentData() == "source_rgb" and self.format.currentData() != "exr":
-            self.format.blockSignals(True)
-            select(self.format, "exr")
-            self.format.blockSignals(False)
         self._sync_enabled()
         QSettings().setValue(SETTINGS_KEY, json.dumps(self.settings().to_dict()))
         self.changed.emit()
@@ -339,22 +365,32 @@ class SettingsPanel(QScrollArea):
             format_tip = ("Foreground and cutout use the selected camera log/gamut in both video and EXR outputs. "
                           "EXR stores the camera-encoded values as float.")
         elif policy == "source_rgb":
-            format_tip = "Original RGB with the new alpha is preserved in a float EXR sequence."
+            format_tip = ("Source RGB bypasses despill and display mapping. Float EXR preserves decoded source RGB values. "
+                          "Video retains the source colour encoding but clips values to 0–1, "
+                          "quantizes them and applies lossy compression.")
         else:
-            format_tip = ("Working RGB uses Rec.709 primaries: video is sRGB encoded; EXR is scene-linear. "
-                          "Video is clipped to its representable range.")
+            format_tip = ("Working RGB uses Rec.709 primaries: video is sRGB encoded. "
+                          "EXR is always scene-linear HDR. "
+                          + "Video is limited to its representable range.")
         self.format.setToolTip(format_tip)
+        self.preview_format.setEnabled("checker" in outputs)
         self.exr_dtype.setEnabled(exr and self.color_output.currentData() != "source_rgb")
         self.exr_dtype.setToolTip("Original RGB output is written as float EXR for precision."
                                   if self.color_output.currentData() == "source_rgb" else "EXR precision.")
-        self.cutout_colour.setEnabled("cutout" in outputs and not exr)
-        self.despill.setEnabled(bool(outputs & {"cutout", "checker"}) and
+        self.cutout_colour.setEnabled(bool(outputs & {"fg", "cutout"}) and not exr and
+                                      policy == "processed_working")
+        self.despill.setEnabled(bool(outputs & {"fg", "cutout", "checker"}) and
                                 self.color_output.currentData() != "source_rgb")
         self.color_output.setEnabled(True)
         self.input_range.setEnabled(self._camera_profile_selected and
                                     getattr(self, "_camera_profile_video_selected", True))
         self.color_warning.setVisible(self._camera_profile_selected or
                                       self.color_output.currentData() == "source_rgb")
+        self.color_warning.setText(
+            "Source RGB bypasses despill and display mapping. Video clips/quantizes decoded source values and is lossy; "
+            "use float EXR to preserve decoded RGB values."
+            if policy == "source_rgb" and not exr else
+            "Input profile is selected per clip. Original RGB + new alpha bypasses despill.")
         self.carry_quality.setEnabled(self.carry.isChecked())
         manual = self.vram_mode.currentData() == "manual"
         self.low_vram.setEnabled(manual)

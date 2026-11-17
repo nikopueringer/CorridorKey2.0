@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 import json
+import math
 import shutil
 import subprocess
 from pathlib import Path
@@ -24,6 +25,23 @@ class VideoInfo:
     height: int
     fps: float
     frame_count: int | None
+
+
+def positive_fps(value) -> float | None:
+    """Return a usable frame rate, or None for absent/invalid metadata."""
+    try:
+        fps = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return fps if math.isfinite(fps) and fps > 0 else None
+
+
+def _parse_frame_rate(value) -> float | None:
+    try:
+        numerator, denominator = str(value).split("/", 1)
+        return positive_fps(float(numerator) / float(denominator))
+    except (ValueError, ZeroDivisionError, OverflowError):
+        return None
 
 
 def _act_error(stderr: str) -> bool:
@@ -60,9 +78,8 @@ def _probe_cached(path_text: str, mtime_ns: int, size: int, ffprobe_bin: str) ->
     try:
         streams = json.loads(result.stdout).get("streams", [])
         stream = streams[0]
-        rate = stream.get("avg_frame_rate") or stream.get("r_frame_rate") or "0/1"
-        numerator, denominator = (float(part) for part in rate.split("/", 1))
-        fps = numerator / denominator if denominator else 0.0
+        fps = (_parse_frame_rate(stream.get("avg_frame_rate"))
+               or _parse_frame_rate(stream.get("r_frame_rate")) or 0.0)
         raw_count = stream.get("nb_frames")
         frame_count = int(raw_count) if raw_count not in (None, "N/A") else None
         return VideoInfo(str(stream.get("codec_name", "unknown")),

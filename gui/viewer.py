@@ -1,9 +1,9 @@
 """Frame viewer: the selected clip's input or any of its outputs, with a scrubber."""
 from __future__ import annotations
 
-import math
 from pathlib import Path
 from corridorkey.outputs import output_metadata
+from corridorkey.media_probe import positive_fps as _positive_fps
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QImage, QKeySequence, QPainter, QPalette, QShortcut
@@ -23,19 +23,12 @@ from PySide6.QtWidgets import (
 from .clips import Clip
 from .frames import FrameLoader
 from .theme import TEXT, VIEWER_BG, font, icon_path
+from corridorkey.display_mapping import PRESETS
 
 VIEWS = (("input", "Input"), ("alpha", "Alpha"), ("fg", "Foreground"),
          ("cutout", "Cutout"), ("checker", "Checker"))
 PLACEHOLDER = ("Drop clips or frame folders here. Select a clip, then click Run queue "
                "below to create output previews.")
-
-
-def _positive_fps(value) -> float | None:
-    try:
-        fps = float(value)
-    except (TypeError, ValueError):
-        return None
-    return fps if math.isfinite(fps) and fps > 0 else None
 
 
 class ImageView(QWidget):
@@ -152,10 +145,12 @@ class ViewerPanel(QWidget):
         self._input_range = "auto"
         self._input_profile = "legacy"
         self._output_profiles: dict[str, str] = {}
+        self._output_transforms: dict[str, bool | str] = {}
         self._output_fps: dict[str, float | None] = {}
         self._manifest_native_fps: float | None = None
         self._input_fps: float | None = None
         self._display_transform = True
+        self._display_mapping = "opendrt_base"
         self._waiting = False
         self._transport: list[QToolButton] = []
 
@@ -182,28 +177,30 @@ class ViewerPanel(QWidget):
         top.setContentsMargins(0, 0, 0, 0)
         top.addWidget(strip)
         top.addStretch(1)
+        view_tools = QHBoxLayout()
         self.view_transform = QCheckBox("View transform")
-        self.view_transform.setToolTip("Decode the selected camera log/gamut to display sRGB. "
-                                       "This affects only the Input preview.")
+        self.view_transform.setToolTip("Apply the selected camera decode and display mapping. "
+                                       "This checkbox bypasses the Input preview only. Export scope is in settings.")
         self.view_transform.setChecked(True)
         self.view_transform.setVisible(False)
         self.view_transform.toggled.connect(self._set_view_transform)
-        top.addWidget(self.view_transform)
+        view_tools.addWidget(self.view_transform)
+        view_tools.addStretch(1)
         self.zoom_label = QLabel()
         self.zoom_label.setObjectName("subtle")
-        top.addWidget(self.zoom_label)
+        view_tools.addWidget(self.zoom_label)
         for text, tip, slot in (("Fit", "Fit to the window (F, or double-click)", self.image.fit),
                                 ("1:1", "Actual pixels", self.image.actual_size)):
             button = QToolButton()
             button.setText(text)
             button.setToolTip(tip)
             button.clicked.connect(slot)
-            top.addWidget(button)
+            view_tools.addWidget(button)
         self.folder_button = QToolButton()
         self.folder_button.setText("Open folder")
         self.folder_button.setToolTip("Open this clip's output folder")
         self.folder_button.clicked.connect(lambda: self._clip and self.open_folder.emit(self._clip))
-        top.addWidget(self.folder_button)
+        view_tools.addWidget(self.folder_button)
 
         self.play = self._icon_button("play", "Play / pause (Space)", self.toggle_play)
         transport = [self._icon_button("step-back", "Previous frame (←)", lambda: self.step(-1)),
@@ -233,6 +230,7 @@ class ViewerPanel(QWidget):
         column.setContentsMargins(10, 10, 10, 8)
         column.setSpacing(8)
         column.addLayout(top)
+        column.addLayout(view_tools)
         column.addWidget(self.guidance_label)
         column.addWidget(self.metadata_label)
         column.addWidget(self.image, 1)
@@ -265,14 +263,31 @@ class ViewerPanel(QWidget):
         self._paths = {"input": clip.source, **outputs} if clip else {}
         self._input_profile = clip.input_color_space if clip else "legacy"
         self._output_profiles = {}
+        self._output_transforms = {}
         self._output_fps = {}
+        self._output_revisions = {}
         self._manifest_native_fps = None
         if clip and outputs:
             metadata, entries = output_metadata(clip.name, outputs, output_root)
             self._output_profiles = {
                 key: value["profile"] for key, value in entries.items() if value.get("profile")}
+            self._output_transforms = {
+                key: value["view_transform"] for key, value in entries.items()
+                if isinstance(value.get("view_transform"), str) and value["view_transform"] in PRESETS}
             self._output_fps = {
                 key: _positive_fps(value.get("native_fps")) for key, value in entries.items()}
+            for key, value in entries.items():
+                revision = value.get("revision") if isinstance(value, dict) else None
+                if not isinstance(revision, str) or not revision:
+                    continue
+                path = outputs.get(key)
+                root = output_root
+                if root is None and path is not None:
+                    root = (path.parent.parent.parent
+                            if path.parent.parent.name == ".corridorkey-renders"
+                            else path.parent)
+                if root is not None:
+                    self._output_revisions[key] = (str(root), clip.name, key, revision)
             self._manifest_native_fps = _positive_fps(metadata.get("native_fps"))
         for button in self.tabs.buttons():
             key = button.property("view")
@@ -309,6 +324,14 @@ class ViewerPanel(QWidget):
     def _set_view_transform(self, enabled: bool) -> None:
         self._display_transform = enabled
         if self._view == "input":
+            self._request()
+
+    def set_display_mapping(self, preset: str) -> None:
+        if preset not in PRESETS and preset != "legacy":
+            preset = "opendrt_base"
+        changed = preset != self._display_mapping
+        self._display_mapping = preset
+        if changed and self._clip is not None and self._view == "input" and self._display_transform:
             self._request()
 
     def has_view(self, key: str) -> bool:
@@ -371,8 +394,11 @@ class ViewerPanel(QWidget):
                             sequence_fps=sequence_fps,
                             cutout_linear=cutout_linear,
                             profile_id=profile_id,
-                            display_transform=self._display_transform if input_view else True,
-                            input_range=self._input_range if input_view else "auto")
+                            display_transform=((self._display_mapping if profile_id != "legacy" else True)
+                                               if self._display_transform else False)
+                                              if input_view else self._output_transforms.get(self._view, True),
+                            input_range=self._input_range if input_view else "auto",
+                            output_revision=None if input_view else self._output_revisions.get(self._view))
 
     def _tick(self) -> None:
         if not self._waiting and self._count:
@@ -391,6 +417,7 @@ class ViewerPanel(QWidget):
         if not self._current(path):
             return
         self._waiting = False
+        fps = _positive_fps(fps) or _positive_fps(self._fps) or 24.0
         fps_changed = fps != self._fps
         self._index, self._count, self._fps = index, count, fps
         if self._timer.isActive() and fps_changed:

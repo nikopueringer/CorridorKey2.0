@@ -7,7 +7,7 @@ import sys
 import traceback
 from pathlib import Path
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from . import APP_USER_MODEL_ID
 from .main_window import MainWindow
@@ -32,7 +32,12 @@ def main() -> int:
         from .macos_setup import prepare
         if not prepare():
             return 0
-    window = MainWindow()
+    from .session import SessionError
+    try:
+        window = MainWindow()
+    except (SessionError, OSError) as exc:
+        QMessageBox.critical(None, "Cannot open saved queue", str(exc))
+        return 1
     # pythonw.exe has no console, so stray exceptions go to the log panel instead.
     sys.excepthook = lambda *exc: window.report_error("".join(traceback.format_exception(*exc)))
     window.show()

@@ -72,6 +72,7 @@ uv pip install --python "$BUNDLED_PYTHON" --system --break-system-packages \
     -r "$SOURCE/requirements.txt" -r "$SOURCE/requirements-gui.txt"
 
 echo "Compiling native macOS launcher..."
+"$BUNDLED_PYTHON" "$SOURCE/scripts/build_opendrt.py"
 xcrun clang -fobjc-arc -mmacosx-version-min=15.0 -framework Cocoa \
     "$ROOT/packaging/macos/launcher.m" -o "$CONTENTS/MacOS/CorridorKey"
 cp "$ROOT/packaging/macos/Info.plist" "$CONTENTS/Info.plist"

@@ -5,7 +5,7 @@ import os
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -133,15 +133,46 @@ class InferenceConfig:
     cutout_linear: bool = False
     despill_strength: float = 0.5
     output_format: str = "video"
+    preview_format: str = "match"
     exr_dtype: str = "half"
     input_color_space: str = "legacy"
     color_output: str = "processed_working"
     input_range: str = "auto"
+    display_mapping: str = "legacy"
+    mapping_output: str = "sdr"
 
     def validate(self) -> None:
+        from .display_mapping import PRESETS
+        if self.display_mapping not in ("legacy", *PRESETS):
+            raise ValueError(f"unsupported display mapping: {self.display_mapping}")
+        # Older saved jobs/API callers may still request "all". Keep them
+        # compatible, but give the value the current video-only SDR meaning.
+        if self.mapping_output == "all":
+            self.mapping_output = "sdr"
+        if self.mapping_output not in ("off", "sdr"):
+            raise ValueError(f"unsupported mapping output scope: {self.mapping_output}")
         validate_hann_window(self.hann_chunk, self.hann_stride)
+        if self.output_format not in ("video", "prores", "exr"):
+            raise ValueError(f"unsupported output format: {self.output_format}")
+        if self.preview_format not in ("video", "match"):
+            raise ValueError(f"unsupported preview format: {self.preview_format}")
         if not self.outputs or not self.outputs <= {"alpha", "fg", "checker", "cutout"}:
             raise ValueError("Select at least one supported output")
+
+    def format_for(self, output: str) -> str:
+        if output == "checker" and self.preview_format == "video":
+            return "video"
+        return self.output_format
+
+    def maps_output(self, output: str) -> bool:
+        if self.display_mapping == "legacy" or self.mapping_output == "off":
+            return False
+        # Display mapping is a viewing transform, not an EXR render transform.
+        if self.format_for(output) not in {"video", "prores"}:
+            return False
+        if output == "checker":
+            return True
+        return output in {"fg", "cutout"} and self.color_output == "processed_working"
 
 
 # Peak GPU memory in GiB by megapixels of model input, measured at each Hann
@@ -682,7 +713,7 @@ def _linear_adjust_inverse_torch(linear: torch.Tensor, meta: dict) -> torch.Tens
     return (linear / gain - pivot) / contrast + pivot
 
 
-def _despill_average_srgb_torch(fg: torch.Tensor, strength: float = 0.5) -> torch.Tensor:
+def _despill_average_torch(fg: torch.Tensor, strength: float = 0.5) -> torch.Tensor:
     if strength <= 0.0:
         return fg
     r = fg[:, 0:1]
@@ -720,6 +751,14 @@ def _chw_to_bgra_f32_cpu(rgb: torch.Tensor, alpha: torch.Tensor) -> np.ndarray:
             .contiguous().cpu().numpy().astype(np.float32, copy=False))
 
 
+def _processed_foreground_torch(meta: dict, logits: torch.Tensor) -> torch.Tensor:
+    """One signed scene-linear foreground shared by every processed output."""
+    model_rgb = _crop_native_torch(logits[:, 1:4].float(), meta)
+    linear = _linear_adjust_inverse_torch(cu.asinh_to_linear(model_rgb), meta)
+    linear = _resize_output_torch(linear, meta)
+    return _despill_average_torch(linear, strength=float(meta.get("despill_strength", 0.5)))
+
+
 def _render_predictions_exr_torch(meta: dict, outputs: set[str],
                                   checker: torch.Tensor,
                                   logits: torch.Tensor) -> dict[str, np.ndarray]:
@@ -732,8 +771,6 @@ def _render_predictions_exr_torch(meta: dict, outputs: set[str],
     """
     alpha_model = logits[:, 0:1].float()
     pa_model = _crop_native_torch(alpha_model, meta).clamp(0.0, 1.0)
-    despill_strength = float(meta.get("despill_strength", 0.5))
-
     pa = _resize_output_torch(pa_model, meta).clamp(0.0, 1.0)
     rendered: dict[str, np.ndarray] = {}
     if "alpha" in outputs:
@@ -743,24 +780,15 @@ def _render_predictions_exr_torch(meta: dict, outputs: set[str],
     if not (outputs & {"fg", "cutout", "checker"}):
         return rendered
 
-    fg_model = logits[:, 1:4].float()
-    pf_model = _crop_native_torch(fg_model, meta)
-    pf_linear = _linear_adjust_inverse_torch(cu.asinh_to_linear(pf_model), meta)
-    pf_linear = _resize_output_torch(pf_linear, meta)
+    foreground = _processed_foreground_torch(meta, logits)
     if "fg" in outputs:
-        rendered["fg"] = _chw_to_bgr_f32_cpu(pf_linear)
+        rendered["fg"] = _chw_to_bgr_f32_cpu(foreground)
     if "cutout" in outputs:
-        pf_linear_despilled = _despill_average_srgb_torch(
-            pf_linear, strength=despill_strength)
-        rendered["cutout"] = _chw_to_bgra_f32_cpu(pf_linear_despilled, pa)
+        rendered["cutout"] = _chw_to_bgra_f32_cpu(foreground, pa)
     if "checker" in outputs:
-        checker_b = checker.to(device=pf_linear.device,
-                               dtype=pf_linear.dtype).unsqueeze(0)
-        bg_lin = cu.srgb_to_linear(checker_b)
-        pf_despill = _despill_average_srgb_torch(
-            pf_linear, strength=despill_strength)
-        comp_lin = pf_despill * pa + bg_lin * (1.0 - pa)
-        rendered["checker"] = _chw_to_bgr_f32_cpu(comp_lin)
+        background = checker.to(device=foreground.device, dtype=foreground.dtype).unsqueeze(0)
+        composite = foreground * pa + cu.srgb_to_linear(background) * (1.0 - pa)
+        rendered["checker"] = _chw_to_bgr_f32_cpu(composite)
     return rendered
 
 
@@ -774,8 +802,6 @@ def _render_predictions_torch(meta: dict, outputs: set[str],
     """
     alpha_model = logits[:, 0:1].float()
     pa_model = _crop_native_torch(alpha_model, meta).clamp(0.0, 1.0)
-    despill_strength = float(meta.get("despill_strength", 0.5))
-
     pa = _resize_output_torch(pa_model, meta).clamp(0.0, 1.0)
     rendered: dict[str, np.ndarray] = {}
     if "alpha" in outputs:
@@ -783,31 +809,18 @@ def _render_predictions_torch(meta: dict, outputs: set[str],
     if not (outputs & {"fg", "cutout", "checker"}):
         return rendered
 
-    fg_model = logits[:, 1:4].float()
-    pf_model = _crop_native_torch(fg_model, meta)
-    pf_linear = _linear_adjust_inverse_torch(cu.asinh_to_linear(pf_model), meta)
-    pf_linear_pos = pf_linear.clamp(min=0.0)
-    pf = _resize_output_torch(cu.linear_to_srgb(pf_linear_pos), meta).clamp(0.0, 1.0)
+    # Match the EXR/camera path before applying the video range and transfer.
+    foreground = _processed_foreground_torch(meta, logits).clamp(0.0, 1.0)
+    encoded = (foreground if meta.get("cutout_linear", False)
+               else cu.linear_to_srgb(foreground))
     if "fg" in outputs:
-        rendered["fg"] = _srgb_to_bgr_uint16_cpu(pf)
+        rendered["fg"] = _srgb_to_bgr_uint16_cpu(encoded)
     if "cutout" in outputs:
-        pf_linear_despilled = _despill_average_srgb_torch(pf_linear_pos, strength=despill_strength)
-        if meta.get("cutout_linear", False):
-            pf_linear_despilled_resized = _resize_output_torch(pf_linear_despilled, meta).clamp(0.0, 1.0)
-            rendered["cutout"] = _srgb_to_bgra_uint16_cpu(pf_linear_despilled_resized, pa)
-        else:
-            pf_despill = _despill_average_srgb_torch(pf, strength=despill_strength)
-            rendered["cutout"] = _srgb_to_bgra_uint16_cpu(pf_despill, pa)
+        rendered["cutout"] = _srgb_to_bgra_uint16_cpu(encoded, pa)
     if "checker" in outputs:
-        checker_b = checker.to(device=pf.device, dtype=pf.dtype).unsqueeze(0)
-        bg_lin = cu.srgb_to_linear(checker_b)
-        alpha = pa
-        pf_despill = _despill_average_srgb_torch(pf, strength=despill_strength)
-        comp_despill_lin = (
-            cu.srgb_to_linear(pf_despill) * alpha + bg_lin * (1.0 - alpha))
-        comp_despill = cu.linear_to_srgb(
-            comp_despill_lin.clamp(min=0.0)).clamp(0.0, 1.0)
-        rendered["checker"] = _srgb_to_bgr_uint16_cpu(comp_despill)
+        background = checker.to(device=foreground.device, dtype=foreground.dtype).unsqueeze(0)
+        composite = foreground * pa + cu.srgb_to_linear(background) * (1.0 - pa)
+        rendered["checker"] = _srgb_to_bgr_uint16_cpu(cu.linear_to_srgb(composite))
     return rendered
 
 
@@ -822,6 +835,49 @@ def _replace_rendered_rgb_with_source(rendered: dict[str, np.ndarray],
         rendered["cutout"] = np.concatenate((source_bgr, alpha), axis=-1).astype(
             np.float32, copy=False)
     return rendered
+
+
+def _map_rendered_working(rendered: dict[str, np.ndarray], preset: str,
+                          mapped_outputs: set[str], checker: torch.Tensor) -> None:
+    """Map unclipped scene RGB once; composite checker AFTER picture formation.
+
+    All arrays remain BGR(A) float. Mapping is limited to video outputs;
+    EXR arrays always retain their scene or source interpretation.
+    Alpha and unmapped camera/source outputs never pass through OpenDRT.
+    """
+    from .display_mapping import map_scene_to_display_linear
+    mapped_cutout = None
+    if mapped_outputs & {"cutout", "checker"}:
+        cutout = rendered["cutout"]
+        mapped_cutout = map_scene_to_display_linear(cutout[..., 2::-1], preset)[..., ::-1]
+    if "checker" in mapped_outputs:
+        alpha = rendered["cutout"][..., 3:4]
+        background = np.ascontiguousarray(checker.permute(1, 2, 0).cpu().numpy()[None, ..., ::-1])
+        rendered["checker"] = (mapped_cutout * alpha
+                                + cu.srgb_to_linear(background) * (1.0 - alpha))
+    if "cutout" in mapped_outputs:
+        rendered["cutout"] = np.concatenate((mapped_cutout, rendered["cutout"][..., 3:4]), axis=-1)
+    if "fg" in mapped_outputs:
+        rendered["fg"] = map_scene_to_display_linear(rendered["fg"][..., ::-1], preset)[..., ::-1]
+
+
+def _float_output_to_video(frames: np.ndarray, name: str, *,
+                           rgb_encoded: bool = False,
+                           cutout_linear: bool = False) -> np.ndarray:
+    """Quantize one float output at the writer boundary, leaving alpha linear.
+
+    Camera/source RGB is already encoded. Checker composites are always linear
+    Rec.709, independently of the foreground policy and its container format.
+    """
+    if name == "alpha":
+        values = np.repeat(frames, 3, axis=-1)
+    else:
+        rgb = frames[..., :3]
+        if name == "checker" or not (rgb_encoded or (name in {"fg", "cutout"} and cutout_linear)):
+            rgb = cu.linear_to_srgb(np.maximum(rgb, 0.0))
+        values = (np.concatenate((rgb, frames[..., 3:4]), axis=-1)
+                  if name == "cutout" else rgb)
+    return (np.clip(values, 0.0, 1.0) * 65535.0).astype(np.uint16)
 
 
 def _write_color_manifest(path: str | os.PathLike, manifest: dict) -> None:
@@ -920,16 +976,21 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
     if cfg.color_output not in ("processed_working", "processed_source", "source_rgb"):
         raise ValueError(f"unsupported color output {cfg.color_output!r}")
     effective_color_output = cfg.color_output
+    mapped_outputs = {name for name in cfg.outputs if cfg.maps_output(name)}
+    if mapped_outputs:
+        # Fail before creating writers if the selected transform is unavailable.
+        from .display_mapping import map_scene_to_display_linear
+        map_scene_to_display_linear(np.zeros((1, 3), np.float32), cfg.display_mapping)
     if cfg.input_color_space != "legacy":
         from .camera_color import PROFILES
         if cfg.input_color_space not in PROFILES:
             raise ValueError(f"unknown input color space {cfg.input_color_space!r}")
-    if effective_color_output == "source_rgb" and cfg.output_format != "exr":
-        raise ValueError("source_rgb requires --output_format exr to preserve source codes")
-    elif (effective_color_output == "processed_source" and is_dir
-          and cfg.frame_dir_linear and cfg.output_format != "exr"):
+    if (effective_color_output in ("processed_source", "source_rgb") and is_dir
+          and cfg.input_color_space == "legacy" and cfg.frame_dir_linear
+          and cfg.output_format != "exr" and cfg.outputs & {"fg", "cutout"}):
         raise ValueError(
-            "processed_source for linear frame sequences requires --output_format exr")
+            "Source RGB output from scene-linear frame sequences requires EXR. "
+            "Select processed_working for display-encoded video.")
     meta["input_color_space"] = cfg.input_color_space
     meta["color_output"] = effective_color_output
     meta["input_range"] = cfg.input_range
@@ -959,42 +1020,58 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
     suffix = {
         "alpha": "alpha",
         "fg": "fg",
-        "checker": f"checker_comp_despill{int(cfg.despill_strength * 100):03d}",
+        "checker": "checker",
         "cutout": "cutout",
     }
     try:
         use_exr = cfg.output_format == "exr"
-        if cfg.output_format not in ("video", "exr"):
-            raise ValueError(f"unsupported output format: {cfg.output_format}")
+        output_formats = {name: cfg.format_for(name) for name in cfg.outputs}
+        output_extensions = {
+            name: ("_exr" if fmt == "exr" else
+                   ".mov" if name == "cutout" or fmt == "prores" else ".mp4")
+            for name, fmt in output_formats.items()
+        }
         for name in sorted(cfg.outputs):
             if name not in suffix:
                 raise ValueError(f"unsupported output choice: {name}")
-            if use_exr:
+            if output_formats[name] == "exr":
                 channels = 4 if name == "cutout" else (1 if name == "alpha" else 3)
                 writers[name] = ExrSequenceWriter(
                     str(render_dir / f"{clip_name}_{suffix[name]}_exr"),
                     fps, (W_out, H_out), channels=channels,
-                    dtype=cfg.exr_dtype, frame_name=suffix[name])
+                    dtype=cfg.exr_dtype, frame_name=f"{clip_name}_{suffix[name]}")
             else:
-                ext = ".mov" if name == "cutout" else ".mp4"
+                ext = output_extensions[name]
                 channels = 4 if name == "cutout" else 3
-                color_trc = "linear" if (name == "cutout" and cfg.cutout_linear) else "iec61966-2-1"
+                linear_rgb = (name in {"fg", "cutout"} and cfg.cutout_linear
+                                 and effective_color_output == "processed_working")
+                color_trc = "linear" if name == "alpha" or linear_rgb else "iec61966-2-1"
                 writers[name] = ThreadedVideoWriter(
                     str(render_dir / f"{clip_name}_{suffix[name]}{ext}"),
                     fps, (W_out, H_out), writer_cfg, channels=channels,
                     color_trc=color_trc,
+                    prores=output_formats[name] == "prores",
                     tag_color=not (
                         cfg.input_color_space != "legacy"
-                        and effective_color_output == "processed_source"
+                        and effective_color_output in ("processed_source", "source_rgb")
                         and name in ("fg", "cutout")))
 
-        if effective_color_output == "source_rgb" and not is_dir:
+        if (effective_color_output == "source_rgb" and not is_dir
+                and cfg.outputs & {"fg", "cutout", "checker"}):
             from .camera_video import CameraVideoReader
             source_reader = CameraVideoReader(
                 input_path, width=int(meta["native_hw"][1]),
                 height=int(meta["native_hw"][0]),
                 input_range=cfg.input_range, ffmpeg_bin=writer_cfg.ffmpeg_bin)
 
+        render_settings = asdict(cfg)
+        render_settings["outputs"] = sorted(cfg.outputs)
+        render_settings["temp_dir"] = str(cfg.temp_dir)
+        render_settings.update(
+            writer=asdict(writer_cfg), output_width=W_out, output_height=H_out,
+            hint_first_frame=str(initial_hint_path) if initial_hint_path else None,
+            hint_video=str(hint_video_path) if hint_video_path else None,
+        )
         output_profiles = {}
         source_output_profile = (
             cfg.input_color_space if cfg.input_color_space != "legacy" else
@@ -1004,7 +1081,7 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                 output_profiles[name] = {"profile": "matte", "data": "matte"}
             elif name == "checker":
                 output_profiles[name] = {
-                    "profile": "linear_rec709" if use_exr else "srgb"}
+                    "profile": "linear_rec709" if output_formats[name] == "exr" else "srgb"}
             elif effective_color_output in ("processed_source", "source_rgb"):
                 output_profiles[name] = {
                     "profile": source_output_profile,
@@ -1013,13 +1090,27 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             else:
                 output_profiles[name] = {
                     "profile": ("linear_rec709" if use_exr else
-                                ("linear_rec709" if name == "cutout" and cfg.cutout_linear
+                                ("linear_rec709" if name in {"fg", "cutout"} and cfg.cutout_linear
                                  else "srgb")),
                     **({"alpha": "straight"} if name == "cutout" else {}),
                 }
-            extension = "_exr" if use_exr else (".mov" if name == "cutout" else ".mp4")
+            extension = output_extensions[name]
             output_profiles[name]["path"] = f"{clip_name}_{suffix[name]}{extension}"
+            output_profiles[name]["format"] = output_formats[name]
             output_profiles[name]["native_fps"] = fps
+            output_profiles[name]["render_settings"] = render_settings
+            output_profiles[name]["display_mapping"] = cfg.display_mapping
+            output_profiles[name]["mapping_baked"] = name in mapped_outputs
+            scene_rgb = (name != "alpha" and name not in mapped_outputs
+                         and (output_profiles[name]["profile"] == "linear_rec709"
+                              or (name in {"fg", "cutout"}
+                                  and effective_color_output != "processed_working")))
+            output_profiles[name]["view_transform"] = (
+                cfg.display_mapping if scene_rgb and cfg.display_mapping != "legacy" else True)
+            output_profiles[name]["reference"] = (
+                "data" if name == "alpha" else "display" if name in mapped_outputs
+                else "source" if effective_color_output != "processed_working" and name != "checker"
+                else "scene" if output_formats[name] == "exr" else "display")
             output_profiles[name]["start_frame"] = int(meta.get("start_frame", 0))
         color_manifest = {
             "schema_version": 1,
@@ -1029,56 +1120,13 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             "input_range": cfg.input_range,
             "outputs": output_profiles,
         }
-        if (cfg.input_color_space != "legacy"
-                and effective_color_output == "processed_source"
+        if (effective_color_output in ("processed_source", "source_rgb")
+                and cfg.outputs & {"fg", "cutout"}
                 and not use_exr):
             color_manifest["video_note"] = (
-                "Camera-log RGB was clipped to [0,1] and encoded through a lossy "
-                "video codec. Camera primaries/TRC tags are omitted; Y'CbCr "
+                "Source-encoded RGB was clipped to [0,1] and encoded through a lossy "
+                "video codec. Camera-log primaries/TRC tags are omitted; Y'CbCr "
                 "matrix metadata is BT.709. Use EXR for unclipped float output.")
-        # Write settings log file in the output folder
-        settings_path = render_dir / f"{clip_name}_settings.txt"
-        try:
-            with open(settings_path, "w") as sf:
-                sf.write(f"CorridorKey v2 Inference Settings Log\n")
-                sf.write(f"====================================\n")
-                sf.write(f"Input: {input_path}\n")
-                sf.write(f"Output Directory: {output_dir}\n")
-                sf.write(f"Resolution: {W_out}x{H_out}\n")
-                sf.write(f"FPS: {fps}\n")
-                sf.write(f"Outputs: {', '.join(sorted(cfg.outputs))}\n")
-                sf.write(f"Output Format: {cfg.output_format}\n")
-                if cfg.output_format == "exr":
-                    sf.write(f"EXR Pixel Type: {cfg.exr_dtype}\n")
-                sf.write(f"Hint First Frame: {initial_hint_path}\n")
-                sf.write(f"Hint Video: {hint_video_path}\n")
-                sf.write(f"Hint Quality (Trust): {cfg.hint_quality}\n")
-                sf.write(f"Carry Hint: {cfg.carry_hint}\n")
-                sf.write(f"Carry Hint Quality: {cfg.carry_hint_quality}\n")
-                sf.write(f"Despill Strength: {cfg.despill_strength}\n")
-                sf.write(f"Cutout Linear: {cfg.cutout_linear}\n")
-                sf.write(f"Frame Dir Linear: {cfg.frame_dir_linear}\n")
-                sf.write(f"Input Color Space: {cfg.input_color_space}\n")
-                sf.write(f"Color Output: {effective_color_output}\n")
-                sf.write(f"Input Range: {cfg.input_range}\n")
-                if (cfg.input_color_space != "legacy"
-                        and effective_color_output == "processed_source"
-                        and not use_exr):
-                    sf.write("Camera-log video output is clipped/quantized and lossy; "
-                             "camera primaries/TRC tags are omitted.\n")
-                sf.write(f"Hann Chunk: {cfg.hann_chunk}\n")
-                sf.write(f"Hann Stride: {cfg.hann_stride}\n")
-                sf.write(f"Low VRAM: {cfg.low_vram}\n")
-                sf.write(f"Model Scale: {cfg.model_scale}\n")
-                sf.write(f"Num Frames: {cfg.num_frames}\n")
-                sf.write(f"Start Mode: {cfg.start_mode}\n")
-                sf.write(f"Seed: {cfg.seed}\n")
-                sf.write(f"Linear Brightness: {cfg.linear_brightness}\n")
-                sf.write(f"Linear Contrast: {cfg.linear_contrast}\n")
-                sf.write(f"Linear Contrast Pivot: {cfg.linear_contrast_pivot}\n")
-        except Exception as e:
-            print(f"[WARNING] Failed to write settings file: {e}")
-
         initial_hint = (
             load_initial_hint_frame(initial_hint_path, meta)
             if none_path(initial_hint_path) is not None else None
@@ -1129,22 +1177,38 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             return source_reader.read_code_frame(absolute_index)
 
         def apply_color_output(rendered, sub):
-            if effective_color_output == "processed_working":
+            if effective_color_output != "source_rgb":
+                if mapped_outputs:
+                    _map_rendered_working(rendered, cfg.display_mapping, mapped_outputs, checker_t)
+                elif (effective_color_output == "processed_working" and "checker" in rendered
+                      and output_formats["checker"] != "exr" and rendered["checker"].dtype != np.uint16):
+                    cutout = rendered["cutout"]
+                    background = np.ascontiguousarray(checker_t.permute(1, 2, 0).cpu().numpy()[None, ..., ::-1])
+                    rendered["checker"] = (np.clip(cutout[..., :3], 0.0, 1.0) * cutout[..., 3:4]
+                                           + cu.srgb_to_linear(background) * (1.0 - cutout[..., 3:4]))
+                if effective_color_output == "processed_source":
+                    return _encode_rendered_camera_source(
+                        rendered, cfg.input_color_space, video=False,
+                        legacy_linear=is_dir and cfg.frame_dir_linear)
                 return rendered
-            if effective_color_output == "processed_source":
-                return _encode_rendered_camera_source(
-                    rendered, cfg.input_color_space, video=not use_exr,
-                    legacy_linear=is_dir and cfg.frame_dir_linear)
+
+            if cfg.outputs <= {"alpha"}:
+                return rendered
 
             # source_rgb keeps the decoded source codes at native dimensions;
             # only the inferred straight-alpha matte comes from the model.
-            if not (cfg.outputs & {"fg", "cutout", "checker"}):
-                return rendered
             source_frames = [original_source_codes(item[0]) for item in sub]
-            source_alpha = (rendered["cutout"][..., 3:4]
-                            if "cutout" in rendered else rendered.get("alpha"))
-            rendered = _replace_rendered_rgb_with_source(rendered, source_frames)
-            if "checker" in rendered and source_alpha is not None:
+            source_alpha = rendered.get("alpha")
+            source_bgr = np.stack([frame[..., ::-1] for frame in source_frames]).astype(
+                np.float32, copy=False)
+            source_output = {}
+            if "alpha" in rendered:
+                source_output["alpha"] = rendered["alpha"]
+            if "fg" in cfg.outputs:
+                source_output["fg"] = source_bgr
+            if "cutout" in cfg.outputs and source_alpha is not None:
+                source_output["cutout"] = np.concatenate((source_bgr, source_alpha), axis=-1)
+            if "checker" in cfg.outputs and source_alpha is not None:
                 bg_srgb = checker_t.permute(1, 2, 0).cpu().numpy()[None]
                 bg_linear = cu.srgb_to_linear(bg_srgb)
                 checker_frames = []
@@ -1156,10 +1220,12 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                         from .camera_color import decode_to_working
                         source_linear = decode_to_working(
                             source_codes, cfg.input_color_space)
+                    if "checker" in mapped_outputs:
+                        source_linear = map_scene_to_display_linear(source_linear, cfg.display_mapping)
                     comp = source_linear * alpha + bg_linear[0] * (1.0 - alpha)
                     checker_frames.append(comp[..., ::-1])
-                rendered["checker"] = np.stack(checker_frames).astype(np.float32)
-            return rendered
+                source_output["checker"] = np.stack(checker_frames).astype(np.float32)
+            return source_output
 
         def write_prediction_batches(items):
             device = next(model.stage2.parameters()).device
@@ -1174,19 +1240,37 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                     logits = model.stage2(rgb_t, baton_t)
                     if isinstance(logits, tuple):
                         logits = logits[0]
-                render_fn = (_render_predictions_exr_torch
-                             if use_exr or effective_color_output == "processed_source"
-                             else _render_predictions_torch)
-                render_outputs = set(cfg.outputs)
-                if (effective_color_output == "source_rgb"
-                        and "checker" in cfg.outputs
-                        and not (cfg.outputs & {"alpha", "cutout"})):
-                    render_outputs.add("alpha")
-                rendered = render_fn(meta, render_outputs, checker_t, logits[0])
+                if effective_color_output == "source_rgb":
+                    # Only infer the matte. RGB comes straight from the
+                    # decoded source, so don't run despill or RGB render paths.
+                    render_outputs = {"alpha"} if cfg.outputs & {
+                        "alpha", "fg", "cutout", "checker"} else set()
+                else:
+                    render_outputs = set(cfg.outputs)
+                    if ("checker" in mapped_outputs or (effective_color_output == "processed_working"
+                            and "checker" in cfg.outputs and output_formats["checker"] != "exr")):
+                        render_outputs.add("cutout")  # Shared foreground/matte for video checker.
+                float_outputs = {
+                    name for name in render_outputs
+                    if use_exr or effective_color_output != "processed_working" or mapped_outputs
+                }
+                video_outputs = render_outputs - float_outputs
+                rendered = {}
+                if float_outputs:
+                    rendered.update(_render_predictions_exr_torch(
+                        meta, float_outputs, checker_t, logits[0]))
+                if video_outputs:
+                    rendered.update(_render_predictions_torch(
+                        meta, video_outputs, checker_t, logits[0]))
                 rendered = apply_color_output(rendered, sub)
                 for hidden in set(rendered) - set(cfg.outputs):
                     del rendered[hidden]
                 for name, frames in rendered.items():
+                    if output_formats[name] != "exr" and frames.dtype != np.uint16:
+                        frames = _float_output_to_video(
+                            frames, name,
+                            rgb_encoded=effective_color_output != "processed_working",
+                            cutout_linear=cfg.cutout_linear)
                     writers[name].write_many(frames)
                 del logits, baton_t, rgb_t, baton_np, rendered
 

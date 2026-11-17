@@ -6,8 +6,12 @@ This community contribution is separate from the official paid plugin.
 
 ## Linux setup
 
-Requirements: a supported NVIDIA GPU and working driver, ffmpeg, `uv`, and
-around 15 GB free for the Python environment, CUDA libraries and model weights.
+Requirements: a supported NVIDIA GPU and working driver, ffmpeg, `uv`, a C++17
+compiler (`build-essential` on Ubuntu/Debian), and around 15 GB free for the
+Python environment, CUDA libraries and model weights. Setup checks the compiler
+before downloading Python packages or model weights; it does not install system
+packages for you. Set `CXX` to a compiler executable path when it is not named
+`c++`.
 Rendering needs additional scratch/output space. Setup uses Python 3.12 and
 the upstream-tested PyTorch 2.9.1 / CUDA 12.8.
 

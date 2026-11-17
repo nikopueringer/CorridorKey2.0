@@ -11,6 +11,7 @@ from corridorkey.camera_color import decode_to_working, encode_from_working
 from corridorkey.runtime import (
     _encode_rendered_camera_source,
     _replace_rendered_rgb_with_source,
+    _float_output_to_video,
     _write_color_manifest,
 )
 from corridorkey import color_utils as cu
@@ -117,6 +118,39 @@ def test_source_rgb_policy_keeps_original_channels_and_predicted_alpha():
     np.testing.assert_array_equal(result["fg"], source[0][..., ::-1][None])
     np.testing.assert_array_equal(result["cutout"][..., :3], source[0][..., ::-1][None])
     np.testing.assert_array_equal(result["cutout"][..., 3:4], alpha)
+
+
+def test_source_video_quantizes_encoded_rgb_without_transforming_or_premultiplying():
+    frames = np.array([[[[.18, .4, 1.2, .25], [-.1, .5, .8, 0.]]]], np.float32)
+    before = frames.copy()
+    video = _float_output_to_video(frames, "cutout", rgb_encoded=True)
+    expected = (np.clip(frames, 0, 1) * 65535).astype(np.uint16)
+    np.testing.assert_array_equal(video, expected)
+    np.testing.assert_array_equal(frames, before)
+    assert video[0, 0, 1, 2] > 0  # RGB survives even at zero alpha.
+
+
+def test_checker_video_encodes_linear_composite_even_with_camera_rgb_policy():
+    frames = np.full((1, 2, 2, 3), .18, np.float32)
+    video = _float_output_to_video(frames, "checker", rgb_encoded=True)
+    expected = int(float(cu.linear_to_srgb(np.array(.18, np.float32))) * 65535)
+    np.testing.assert_allclose(video, expected, atol=1)
+
+
+def test_alpha_video_is_linear_three_channel_matte():
+    frames = np.full((1, 2, 2, 1), .25, np.float32)
+    video = _float_output_to_video(frames, "alpha")
+    assert video.shape == (1, 2, 2, 3)
+    np.testing.assert_array_equal(video, int(.25 * 65535))
+
+
+def test_working_cutout_video_encoding_respects_linear_choice_and_preserves_alpha():
+    frames = np.full((1, 1, 1, 4), .18, np.float32)
+    linear = _float_output_to_video(frames, "cutout", cutout_linear=True)
+    srgb = _float_output_to_video(frames, "cutout", cutout_linear=False)
+    assert linear[0, 0, 0, 0] == int(.18 * 65535)
+    assert srgb[0, 0, 0, 0] > linear[0, 0, 0, 0]
+    assert srgb[0, 0, 0, 3] == linear[0, 0, 0, 3]
 
 
 def test_processed_source_exr_preserves_overrange_rgb_and_alpha():

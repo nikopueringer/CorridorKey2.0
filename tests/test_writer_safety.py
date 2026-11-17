@@ -214,3 +214,26 @@ def test_prores_stream_metadata_uses_frame_level_transfer_and_keeps_camera_tags_
     camera_metadata = probe(camera_path)
     assert camera_metadata.get("color_primaries", "unknown") == "unknown"
     assert camera_metadata.get("color_transfer", "unknown") == "unknown"
+
+
+@pytest.mark.parametrize("channels", [3, 4])
+def test_explicit_prores_preserves_rgb_and_straight_alpha(tmp_path, channels):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("FFmpeg is required")
+    # Unsaturated colour patches catch a mismatch between the actual YUV matrix
+    # and its tags; varying alpha catches accidental premultiplication.
+    frames = np.empty((1, 16, 48, channels), np.uint16)
+    for index, bgra in enumerate(((.15, .35, .75, 0), (.7, .2, .4, .5), (.3, .7, .2, 1))):
+        frames[:, :, index * 16:(index + 1) * 16] = np.array(bgra[:channels]) * 65535
+    path = tmp_path / "master.mov"
+    writer = ThreadedVideoWriter(str(path), 25, (48, 16), WriterConfig(threads=1),
+                                 channels=channels, prores=True, tag_color=False)
+    writer.write_many(frames)
+    writer.release()
+    data = subprocess.check_output([
+        ffmpeg, "-v", "error", "-i", str(path), "-frames:v", "1", "-f", "rawvideo",
+        "-pix_fmt", "bgra64le" if channels == 4 else "bgr48le", "pipe:1",
+    ])
+    decoded = np.frombuffer(data, dtype="<u2").reshape(frames.shape).astype(np.float32) / 65535
+    np.testing.assert_allclose(decoded, frames.astype(np.float32) / 65535, atol=.01)

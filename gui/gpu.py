@@ -14,6 +14,7 @@ class GpuMonitor(QObject):
     def __init__(self, parent=None, interval_ms: int = 3000):
         super().__init__(parent)
         self._proc: QProcess | None = None
+        self._closed = False
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._poll)
         if not self.status_text() and shutil.which("nvidia-smi"):
@@ -28,13 +29,14 @@ class GpuMonitor(QObject):
         return ""
 
     def shutdown(self) -> None:
+        self._closed = True
         self._timer.stop()
         if self._proc is not None:
             self._proc.kill()
             self._proc.waitForFinished(1000)
 
     def _poll(self) -> None:
-        if self._proc is not None:
+        if self._closed or self._proc is not None:
             return
         self._proc = QProcess(self)
         self._proc.finished.connect(self._on_finished)

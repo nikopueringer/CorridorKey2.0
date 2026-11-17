@@ -5,7 +5,7 @@ from collections import Counter
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import QSettings, QSize, Qt, QUrl
+from PySide6.QtCore import QSettings, QSignalBlocker, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QFont, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QFileDialog,
@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from corridorkey.outputs import OWNER_FILE
 
 from .clip_box import ClipBox
 from .clip_list import ClipList
@@ -42,16 +43,32 @@ from .gpu import GpuMonitor
 from .runner import QueueRunner
 from .resolve_engine import ResolveEngine
 from .settings_panel import SettingsPanel
+from .session import QueueSession, SessionState, export_queue_file, load_queue_file
+from .job_process import job_paths, try_job_lock, read_receipt
 from .theme import font, icon_path, panel_title
 from .viewer import ViewerPanel
 
 CLIP_FILTER = (f"Clips ({' '.join('*' + ext for ext in sorted(VIDEO_EXTS))});;"
                "All files (*)")
+QUEUE_FILTER = "CorridorKey queue (*.json *.txt);;All files (*)"
 
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, session_path: Path | None = None):
         super().__init__()
+        self.session = QueueSession(session_path)
+        self.session.acquire_lock()
+        try:
+            saved_session_exists = self.session.path.exists()
+            saved = self.session.load()
+        except Exception:
+            self.session.close()
+            raise
+        self._restoring_session = True
+        self._active_job = saved.active_job
+        self._waiting_for_job = False
+        self._saved_statuses = {}
+        self._session_error = ""
         if sys.platform.startswith("linux"):
             title = "CorridorKey 2.0 · Community Linux build"
         elif sys.platform == "darwin":
@@ -81,7 +98,23 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(self._build())
         self._connect()
         self._restore()
+        if saved_session_exists:
+            self.settings.load(saved.settings)
+        self.queue.add(saved.clips)
+        for clip in saved.clips:
+            if str(clip.source) in saved.selected_sources:
+                self.queue._items[clip].setSelected(True)
         self._show_selection()
+        self._restoring_session = False
+        self.runner.session_path = self.session.path
+        self.runner.before_start = self._save_before_start
+        self._recovery_timer = QTimer(self)
+        self._recovery_timer.setInterval(1000)
+        self._recovery_timer.timeout.connect(self._recover_job)
+        self._recover_job()
+        self._save_session()
+        if saved.clips and not self._waiting_for_job:
+            self.status.setText("Queue restored. Run queue continues pending clips; completed clips are skipped.")
 
     def _header(self) -> QFrame:
         header = QFrame()
@@ -128,6 +161,16 @@ class MainWindow(QMainWindow):
             button.clicked.connect(slot)
             buttons.addWidget(button)
         column.addLayout(buttons)
+        files = QHBoxLayout()
+        self.import_queue_button = QPushButton("Load queue…")
+        self.import_queue_button.setToolTip("Replace the queue and render settings from a saved JSON text file.")
+        self.import_queue_button.clicked.connect(self.import_queue)
+        self.export_queue_button = QPushButton("Export queue…")
+        self.export_queue_button.setToolTip("Save clip order, hints, camera profiles, settings and statuses as JSON text.")
+        self.export_queue_button.clicked.connect(self.export_queue)
+        files.addWidget(self.import_queue_button)
+        files.addWidget(self.export_queue_button)
+        column.addLayout(files)
 
         right = QWidget()
         right.setObjectName("sidePanel")
@@ -200,6 +243,10 @@ class MainWindow(QMainWindow):
         self.clip_box.edited.connect(self.queue.refresh)
         self.clip_box.edited.connect(lambda _clip: self._show_selection())
         self.settings.changed.connect(self._show_selection)
+        self.queue.changed.connect(self._save_session)
+        self.queue.itemSelectionChanged.connect(self._save_session)
+        self.clip_box.edited.connect(lambda _clip: self._save_session())
+        self.settings.changed.connect(self._save_session)
         self.runner.clip_started.connect(self._on_clip_started)
         self.runner.clip_changed.connect(self._on_clip_changed)
         self.runner.log.connect(self.log.appendPlainText)
@@ -251,6 +298,96 @@ class MainWindow(QMainWindow):
         else:
             self.status.setText(f"{clip.name} has no output folder yet.")
 
+    def _queue_snapshot(self) -> SessionState:
+        return SessionState(
+            self.queue.clips(), self.settings.settings(),
+            [str(clip.source) for clip in self.queue.selected_clips()], self._active_job)
+
+    def export_queue(self) -> None:
+        folder = QSettings().value("window/queueDir", self._last_dir())
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "Export queue as text", str(Path(folder) / "CorridorKey-queue.json"), QUEUE_FILTER)
+        if not filename:
+            return
+        path = Path(filename)
+        # User exports must never replace the running session or its job lease.
+        reserved = (self.session.path, Path(str(self.session.path) + ".lock"),
+                    *job_paths(self.session.path), self.session.path.with_suffix(".render.log"))
+        try:
+            if path.resolve() in {item.resolve() for item in reserved}:
+                raise ValueError("Choose a different file; this one is used by the live queue.")
+            export_queue_file(path, self._queue_snapshot())
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            QMessageBox.critical(self, "Could not export queue", str(exc))
+            return
+        QSettings().setValue("window/queueDir", str(path.parent))
+        self.status.setText(f"Exported {len(self.queue.clips())} clips to {path.name}.")
+
+    def _queue_import_busy(self) -> bool:
+        return self.runner.is_running() or self._waiting_for_job or self._active_job is not None
+
+    def import_queue(self) -> None:
+        if self._queue_import_busy():
+            self.status.setText("Stop the current render before loading a different queue.")
+            return
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "Load queue", QSettings().value("window/queueDir", self._last_dir()), QUEUE_FILTER)
+        if not filename:
+            return
+        path = Path(filename)
+        try:
+            state = load_queue_file(path)
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            QMessageBox.critical(self, "Could not load queue", str(exc))
+            return
+        if self.queue.clips():
+            answer = QMessageBox.question(
+                self, "Replace queue?",
+                f"Replace the current {len(self.queue.clips())} clips and render settings "
+                f"with {len(state.clips)} clips from {path.name}?\n"
+                "Media and rendered files will stay on disk. Rendering will not start automatically.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        # Dialogs run a nested event loop: recheck before changing the queue.
+        if self._queue_import_busy():
+            self.status.setText("Stop the current render before loading a different queue.")
+            return
+        lease = try_job_lock(self.session.path)
+        if lease is None:
+            self._recover_job()
+            return
+        try:
+            # Persist the validated replacement before exposing it in the UI.
+            # A read/write failure leaves the current list and settings intact.
+            self.session.save(state)
+            self._restoring_session = True
+            try:
+                with QSignalBlocker(self.settings), QSignalBlocker(self.queue):
+                    self.settings.load(state.settings)
+                    self.queue.replace_clips(state.clips, state.selected_sources)
+                self._active_job = None
+                self._saved_statuses = {clip: clip.status for clip in state.clips}
+                self._session_error = ""
+            finally:
+                self._restoring_session = False
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            QMessageBox.critical(self, "Could not load queue", str(exc))
+            return
+        finally:
+            lease.unlock()
+        self._counts.clear()
+        self.progress.setValue(0)
+        self._show_selection()
+        QSettings().setValue("window/queueDir", str(path.parent))
+        missing = sum(not clip.source.exists() or
+                      (clip.hint_path is not None and not clip.hint_path.exists()) for clip in state.clips)
+        message = f"Loaded {len(state.clips)} clips. Run queue continues pending clips."
+        if missing:
+            message += f" {missing} clips have unavailable media or hints; reconnect their drive before rendering."
+        self.status.setText(message)
+
     def _output_dir(self, clip: Clip) -> Path:
         settings = self.settings.settings()
         target = clip.output_dir or output_dir_for(clip, settings.output_parent)
@@ -259,6 +396,11 @@ class MainWindow(QMainWindow):
         # Keep old flat renders readable; new work uses the source-owned root.
         parent = Path(settings.output_parent) if settings.output_parent else clip.path.parent
         legacy = parent / f"out_{clip.path.stem}"
+        if settings.output_parent and not (legacy / OWNER_FILE).is_file():
+            # Old shared folders have no source identity. A same-named clip
+            # elsewhere could own these pixels, so don't attach them to this
+            # clip merely because its output root is currently empty.
+            return target
         return legacy if find_outputs(clip, legacy) else target
 
     def _outputs(self, clip: Clip | None) -> dict[str, Path]:
@@ -278,19 +420,18 @@ class MainWindow(QMainWindow):
         self.viewer.set_sequence_fps(settings.frame_dir_fps)
         self.viewer.set_cutout_linear(settings.cutout_linear)
         self.viewer.set_input_range(settings.input_range)
+        self.viewer.set_display_mapping(settings.display_mapping)
         self.viewer.set_clip(clip, self._outputs(clip), self._output_dir(clip) if clip else None)
 
     def run_queue(self) -> None:
         if self.runner.is_running():
             return
+        self._recover_job()
+        if self._waiting_for_job or self._session_error:
+            return
         if self.queue.next_queued() is None:
-            selected = self.queue.selected_clips()
-            if not selected:
-                self.status.setText("Nothing queued. Add clips, or select finished ones "
-                                    "to run again.")
-                return
-            for clip in selected:
-                self.queue.requeue(clip)
+            self.status.setText("Nothing pending. To rerender a clip, right-click it and choose Run again.")
+            return
         from corridorkey.outputs import source_identity, validate_destination
         settings = self.settings.settings()
         destinations = {}
@@ -298,6 +439,10 @@ class MainWindow(QMainWindow):
             for clip in self.queue.clips():
                 if clip.status != QUEUED:
                     continue
+                if not clip.source.exists():
+                    raise FileNotFoundError(f"Source unavailable: {clip.source}. Reconnect its drive before continuing.")
+                if clip.hint_path is not None and not clip.hint_path.exists():
+                    raise FileNotFoundError(f"Hint unavailable: {clip.hint_path}")
                 destination = output_dir_for(clip, settings.output_parent).resolve()
                 identity = source_identity(clip.source)["id"]
                 if destination in destinations and destinations[destination] != identity:
@@ -313,6 +458,7 @@ class MainWindow(QMainWindow):
         self.loader.release()
         self.settings.setEnabled(False)
         self.run_button.setEnabled(False)
+        self.import_queue_button.setEnabled(False)
         self.stop_button.setEnabled(True)
         self.runner.start(self.queue.next_queued, self.settings.settings())
 
@@ -322,6 +468,10 @@ class MainWindow(QMainWindow):
 
     def _on_clip_changed(self, clip: Clip) -> None:
         self.queue.refresh(clip)
+        if self._saved_statuses.get(clip) != clip.status:
+            if clip.status in (DONE, FAILED, STOPPED):
+                self._active_job = None
+            self._save_session()
         selected = clip in self.queue.selected_clips()
         if clip.status == RUNNING:
             self.progress.setValue(int(clip.progress * 1000))
@@ -343,6 +493,7 @@ class MainWindow(QMainWindow):
         self.engine_button.setEnabled(True)
         self.settings.setEnabled(True)
         self.run_button.setEnabled(True)
+        self.import_queue_button.setEnabled(True)
         self.stop_button.setEnabled(False)
         self.progress.setValue(0)
         parts = [f"{self._counts[s]} {s.lower()}"
@@ -391,6 +542,80 @@ class MainWindow(QMainWindow):
                 splitter.restoreState(store.value(key))
         self.log_toggle.setChecked(store.value("window/log", "true") in (True, "true"))
 
+    def _save_session(self, *, strict: bool = False) -> None:
+        if self._restoring_session:
+            return
+        try:
+            self.session.save(self._queue_snapshot())
+            self._saved_statuses = {clip: clip.status for clip in self.queue.clips()}
+            self._session_error = ""
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            message = f"Queue could not be saved: {exc}"
+            if self._session_error != message:
+                self.report_error(message)
+            self._session_error = message
+            if strict:
+                raise
+
+    def _save_before_start(self, active_job: dict) -> None:
+        self._active_job = active_job
+        self._save_session(strict=True)
+
+    def _recover_job(self) -> None:
+        if self.runner.is_running():
+            return
+        lease = try_job_lock(self.session.path)
+        busy = lease is None
+        self._waiting_for_job = busy
+        self.run_button.setEnabled(not busy)
+        self.engine_button.setEnabled(not busy)
+        self.settings.setEnabled(not busy)
+        self.queue.setEnabled(not busy)
+        self.clip_box.setEnabled(not busy)
+        self.import_queue_button.setEnabled(not busy and self._active_job is None)
+        if busy:
+            self.status.setText("The previous render is still running. Waiting before resuming the queue…")
+            self._recovery_timer.start()
+            return
+        self._recovery_timer.stop()
+        try:
+            self._reconcile_job()
+            self.import_queue_button.setEnabled(self._active_job is None)
+        finally:
+            lease.unlock()
+
+    def _reconcile_job(self) -> None:
+        """Reconcile receipts while holding the execution lock against late children."""
+        if not self._active_job:
+            return
+        receipt = read_receipt(self.session.path, self._active_job["token"])
+        clip = next((clip for clip in self.queue.clips()
+                     if str(clip.source) == self._active_job.get("source")), None)
+        if clip is not None and receipt.get("status") in ("done", "failed"):
+            clip.status = DONE if receipt["status"] == "done" else FAILED
+            clip.progress = 1.0 if clip.status == DONE else 0.0
+            clip.detail = ("Completed after the previous window closed." if clip.status == DONE
+                           else "Previous render failed; see the recovered log. Use Run again to retry.")
+            self.queue.refresh(clip)
+            log_path = self.session.path.with_suffix(".render.log")
+            try:
+                self.log.appendPlainText(log_path.read_text(encoding="utf-8")[-100000:])
+            except OSError:
+                pass
+        # No matching completion receipt means the interrupted clip must rerun.
+        # Clearing the token also rejects a late child that has not started yet.
+        previous_job = self._active_job
+        self._active_job = None
+        try:
+            self._save_session(strict=True)
+        except (OSError, RuntimeError, ValueError, TypeError):
+            self._active_job = previous_job
+            self.run_button.setEnabled(False)
+            self._recovery_timer.start()
+            return
+        self._show_selection()
+        self.status.setText("Previous render finished. Run queue continues pending clips.")
+
     def closeEvent(self, event) -> None:
         if self.runner.is_running():
             answer = QMessageBox.question(
@@ -399,6 +624,8 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             self.runner.stop()
+        self._save_session()
+        self._recovery_timer.stop()
         store = QSettings()
         store.setValue("window/geometry", self.saveGeometry())
         store.setValue("window/split", self.split.saveState())
@@ -407,4 +634,5 @@ class MainWindow(QMainWindow):
         self.loader.shutdown()
         self.engine.stop()
         self.gpu.shutdown()
+        self.session.close()
         event.accept()

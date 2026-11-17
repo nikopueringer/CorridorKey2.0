@@ -96,7 +96,9 @@ class Engine:
                     self.model, str(source), str(root / "output"), cfg, WriterConfig(),
                     initial_hint_path=None, hint_video_path=None)
                 check_cancel()
-                files = list(outputs["cutout"].glob("cutout_*.exr"))
+                # Runtime returns the committed cutout directory. Accept both
+                # older bare names and the clip-prefixed sequence filenames.
+                files = [path for path in outputs["cutout"].glob("*.exr") if path.is_file()]
                 if len(files) != 1:
                     raise RuntimeError("Expected exactly one keyed EXR from the engine")
                 result = cv2.imread(str(files[0]), cv2.IMREAD_UNCHANGED)

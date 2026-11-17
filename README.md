@@ -31,8 +31,10 @@ after enough completed work is available. Completion records total and keying ti
 per clip, plus the queue's total time. Low-VRAM stage-two inference has its own
 progress; finishing the encoder does not display an unsupported ETA.
 
-Render results are published as complete generations: cancellation and write errors
-preserve the last successful output. New source-specific output folder names avoid
+Render results are ordinary files directly inside each output folder; EXR frames
+are one directory level below. No output links are created. Render settings remain
+in the colour JSON.
+Cancellation and write errors preserve the last successful output. New source-specific output folder names avoid
 collisions between identically named clips. See [output storage and compatibility](docs/CAMERA_COLOR.md).
 
 ## Setup
@@ -166,6 +168,32 @@ Resolve plugin. The viewer shows the decoded video FPS, frame count, size and
 duration; **Sequence FPS** only controls folders of still frames. The **Cutout**
 tab displays straight alpha over a checker, including ProRes 4444 output.
 
+The desktop queue is saved automatically when clips, hints, camera profiles,
+settings or job statuses change. After restarting, **Run queue** continues the
+pending clips and skips completed ones. An interrupted clip starts from its
+first frame; intermediate neural-model state is not a resumable checkpoint.
+Failed clips retain their error and can be retried with **Run again** in the
+clip's context menu. To rerender completed clips, use that same explicit action.
+Missing media stays in the queue so its drive can be reconnected.
+
+**Export queue…** saves a readable UTF-8 JSON text file with clip order, source
+and hint paths, camera profiles, render settings and statuses. **Load queue…**
+restores it, asking before replacing a nonempty queue. Loading is available when
+rendering is stopped and never starts a render automatically. Completed clips
+stay completed; running or stopped clips become pending and restart from frame
+one. The file references media and outputs; it does not copy them. Exported paths
+are absolute. If edited to be relative, paths resolve beside the queue file.
+JSON text can use a `.json` or `.txt` filename; missing media is kept in the list.
+
+If a render survives a GUI crash, the reopened app waits for it to finish and
+recovers its completion status before allowing another render. Queue state and
+the latest render log live in the application's data directory, outside the
+output folders. A second GUI cannot overwrite the same saved queue.
+
+**GPU memory → Auto** sizes each clip's window to available memory. If a render
+runs out of GPU memory, the queue pauses and leaves later clips pending; adjust
+the memory settings and use **Run again** on the failed clip before continuing.
+
 Some DNxHR 444 files use variable Adaptive Color Transform (ACT), which the
 FFmpeg decoder does not support. Such files can otherwise decode with a strong
 pink/green cast despite returning frames successfully. The app and CLI reject
@@ -178,6 +206,14 @@ Each queued clip can select a camera transfer function and gamut. Mathematical
 conversion feeds the model linear working RGB while preserving its HDR input
 contract. Choose processed working colour, processed camera colour, or original
 RGB with the new alpha. See [camera profiles, precision and output interpretation](docs/CAMERA_COLOR.md).
+
+**Display mapping** offers eight OpenDRT looks with a saved output scope:
+SDR working video + video checker, or preview only. EXR pixels are never
+display-mapped; working-RGB EXRs keep scene-linear HDR values.
+Alpha, original source RGB and camera-log foreground exports are not tone-mapped.
+This experimental OpenDRT integration is submitted for upstream review. License
+compatibility remains unresolved and needs review before merging or releasing
+combined packages; see the camera workflow document.
 
 ## Quick Start
 
@@ -374,11 +410,11 @@ Default outputs are `alpha` and `fg`.
 Available output choices:
 
 - `alpha`: matte preview.
-- `fg`: raw foreground RGB prediction preview.
+- `fg`: processed foreground RGB with the selected despill, without alpha.
 - `checker`: predicted foreground composited over a checkerboard with customizable despill applied.
-- `cutout`: predicted foreground multiplied by predicted alpha (un-premultiplied straight color, despilled).
+- `cutout`: the same despilled foreground RGB plus predicted alpha, stored straight (un-premultiplied).
 
-`raw_fg` and `foreground` are accepted aliases for `fg`.
+`raw_fg` and `foreground` remain accepted aliases for `fg`; despill applies to them too.
 
 Select outputs explicitly:
 
@@ -395,7 +431,7 @@ more ffmpeg encoding. For fastest normal use, keep the default `alpha fg`. Add
 
 ### Despill Strength
 
-Use `--despill_strength` (value from `0.0` for no despill to `1.0` for full despill, defaults to `0.5`) to configure the despill amount applied to the `checker` and `cutout` outputs.
+Use `--despill_strength` (value from `0.0` for no despill to `1.0` for full despill, defaults to `0.5`) to configure the despill amount applied equally to `fg`, `cutout` and `checker`, in working linear light. Foreground and Cutout share the same RGB; Cutout adds straight alpha.
 
 ```
 python infer.py \
@@ -405,13 +441,18 @@ python infer.py \
   --despill_strength 0.75
 ```
 
-### Cutout Linear
+### Video RGB encoding
 
-By default, the straight color for the `cutout` output is in sRGB color space. If you want to export the cutout as straight scene-linear RGB instead of sRGB (common for linear VFX compositing pipelines), pass:
+By default, working Foreground and Cutout video RGB use sRGB encoding.
+For linear RGB in both outputs, pass:
 
 ```
---cutout_linear
+--video_rgb_linear
 ```
+
+`--cutout_linear` remains an alias; the option now applies to both FG and Cutout.
+Alpha remains straight and linear. With OpenDRT enabled the linear RGB is
+**display-linear**, not scene-linear HDR. Use EXR for unclipped scene values.
 
 `--stage2_batch` controls how many final-resolution frames are run and rendered
 together in stage 2. The default is `1`, which uses the least memory and was
@@ -423,10 +464,24 @@ no slower than larger batches in our tests.
 
 ## HDR EXR Output
 
+The HDR contract below describes working-RGB EXR output. Display mapping is
+never baked into EXR. Source-colour EXR can instead preserve the selected camera
+encoding; **Original RGB + new alpha** stores decoded source RGB without a colour
+round trip through the model.
+
 By default, all outputs are ffmpeg-encoded preview videos. That path is
 display-referred: values are clipped to `[0, 1]` and quantized for video
 encoding (10-bit `yuv444p10le` x264 for `alpha`/`fg`/`checker`, ProRes 4444
 for `cutout`). HDR values above 1.0 do not survive the video path.
+
+For **ProRes 4444 MOV** for every selected result, use `--output_format prores`.
+Cutout includes straight alpha; Foreground and Alpha are separate files. In the
+desktop UI, select **Result format → ProRes 4444 · MOV**.
+
+The checkerboard review movie can use a separate format: `--preview_format video`
+writes it as MP4 even when the main result is EXR or ProRes. This is the desktop
+default. `--preview_format match` uses the main format and remains the CLI default
+for compatibility. These choices do not require a second model inference pass.
 
 For full HDR float output, pass:
 
@@ -435,7 +490,7 @@ For full HDR float output, pass:
 ```
 
 Each selected output is then written as an OpenEXR image sequence in its own
-subdirectory of the output directory (e.g. `<clip>_fg_exr/fg_000000.exr`),
+subdirectory of the output directory (e.g. `<clip>_fg_exr/<clip>_fg_000000.exr`),
 instead of a video file:
 
 - `fg`, `cutout`, and `checker` color is unclamped scene-linear RGB. Values
@@ -444,8 +499,12 @@ instead of a video file:
   display-independent coverage, not HDR data).
 - `cutout` is straight (un-premultiplied) linear RGB plus alpha in one RGBA
   EXR. `--cutout_linear` is irrelevant here: EXR output is always scene-linear.
-- `--despill_strength` applies to `cutout` and `checker` as usual, computed in
+- `--despill_strength` applies equally to `fg`, `cutout` and `checker`, computed in
   linear light.
+
+Every EXR frame includes the clip name, output kind (`alpha`, `fg`, `cutout`,
+or `checker`) and a six-digit frame number starting at `000000`. Existing
+sequences with shorter frame names remain readable; their files are not renamed.
 
 EXR pixel type defaults to `half` (float16, the VFX interchange standard).
 Half cannot represent values above 65504, so half output is clamped to the
@@ -476,7 +535,8 @@ python infer.py \
 Note that `--frame_dir_linear` matters on the input side: without it, EXR
 frames are treated as display-coded and clipped to `[0, 1]` before the model
 sees them. The runtime prints a warning if EXR input is read without the flag.
-The ffmpeg encoding options below only apply to `--output_format video`.
+The configurable ffmpeg encoding options below apply to the MP4 outputs,
+including `--preview_format video`. ProRes uses a fixed 4444 encoder profile.
 
 ## Video Encoding
 

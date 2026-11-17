@@ -64,6 +64,7 @@ def test_gui_args_include_nondefault_profile_options_only(tmp_path, monkeypatch)
     assert "--input_color_space" not in defaults
     assert "--color_output" not in defaults
     assert "--input_range" not in defaults
+    assert "--display_mapping" not in defaults
 
     video.input_color_space = "apple_log2_awg2"
     args = infer_args(video, JobSettings(color_output="processed_source", input_range="legal"),
@@ -71,13 +72,35 @@ def test_gui_args_include_nondefault_profile_options_only(tmp_path, monkeypatch)
     assert args[args.index("--input_color_space") + 1] == "apple_log2_awg2"
     assert args[args.index("--color_output") + 1] == "processed_source"
     assert args[args.index("--input_range") + 1] == "legal"
+    assert args[args.index("--display_mapping") + 1] == "opendrt_base"
+    assert args[args.index("--mapping_output") + 1] == "sdr"
+    legacy_scope = infer_args(video, JobSettings(mapping_output="all"), tmp_path / "out")
+    assert legacy_scope[legacy_scope.index("--mapping_output") + 1] == "sdr"
+    assert JobSettings.from_dict({"mapping_output": "all"}).mapping_output == "sdr"
 
-    legacy_original = infer_args(video, JobSettings(color_output="source_rgb",
-                                                     output_format="video",
-                                                     exr_dtype="half"), tmp_path / "out")
-    assert legacy_original[legacy_original.index("--color_output") + 1] == "source_rgb"
-    assert legacy_original[legacy_original.index("--output_format") + 1] == "exr"
-    assert legacy_original[legacy_original.index("--exr_dtype") + 1] == "float"
+    for output_format in ("video", "prores", "exr"):
+        original = infer_args(video, JobSettings(color_output="source_rgb",
+                                                 output_format=output_format,
+                                                 exr_dtype="half"), tmp_path / "out")
+        assert original[original.index("--color_output") + 1] == "source_rgb"
+        assert original[original.index("--output_format") + 1] == output_format
+        assert original[original.index("--preview_format") + 1] == "video"
+        if output_format == "exr":
+            assert original[original.index("--exr_dtype") + 1] == "float"
+        else:
+            assert "--exr_dtype" not in original
+
+
+def test_infer_cli_rejects_retired_mapping_all_value(monkeypatch, capsys):
+    import sys
+    import infer
+
+    monkeypatch.setattr(sys, "argv", ["infer.py", "--input", "unused", "--output_dir", "unused",
+                                       "--mapping_output", "all"])
+    with pytest.raises(SystemExit) as exc:
+        infer.main()
+    assert exc.value.code == 2
+    assert "invalid choice: 'all'" in capsys.readouterr().err
 
 
 def test_camera_profile_frame_sequence_is_not_double_decoded(tmp_path, monkeypatch):
@@ -101,6 +124,38 @@ def test_input_preview_view_transform_decodes_camera_profile():
     raw = _camera_display8(codes, "apple_log2_awg2", False)
     np.testing.assert_allclose(transformed[0, 0], [118, 118, 118], atol=1)
     assert raw[0, 0, 0] > transformed[0, 0, 0]
+
+
+def test_viewer_mapping_selection_is_input_only_and_can_be_bypassed(qt_app, tmp_path):
+    class Loader(QObject):
+        loaded = Signal(str, int, int, float, object)
+        failed = Signal(str, str)
+
+        def __init__(self):
+            super().__init__()
+            self.requests = []
+
+        def request(self, path, index, **kwargs):
+            self.requests.append(kwargs)
+
+    loader = Loader()
+    viewer = ViewerPanel(loader)
+    source = tmp_path / "plate.mov"
+    clip = Clip(source, source, False, input_color_space="arri_logc4_awg4")
+    try:
+        viewer.set_clip(clip, {"fg": tmp_path / "fg.mov"})
+        assert loader.requests[-1]["display_transform"] == "opendrt_base"
+        viewer.set_display_mapping("opendrt_standard")
+        assert loader.requests[-1]["display_transform"] == "opendrt_standard"
+        viewer.view_transform.setChecked(False)
+        assert loader.requests[-1]["display_transform"] is False
+        viewer.show_view("fg")
+        assert loader.requests[-1]["display_transform"] is True
+        viewer.show_view("input")
+        viewer.view_transform.setChecked(True)
+        assert loader.requests[-1]["display_transform"] == "opendrt_standard"
+    finally:
+        viewer.close()
 
 
 def test_output_profiles_keep_standard_srgb_linear_and_matte_previews(tmp_path):
@@ -221,7 +276,9 @@ def test_main_window_starts_and_applies_frame_folder_camera_profile(qt_app, tmp_
     clip = Clip(frame_dir, frame_dir, True)
     window = None
     try:
-        window = MainWindow()
+        window = MainWindow(session_path=tmp_path / "queue.json")
+        assert [window.settings.mapping_output.itemData(i)
+                for i in range(window.settings.mapping_output.count())] == ["sdr", "off"]
         window.queue.add([clip])
         window.queue.select(clip)
         qt_app.processEvents()
@@ -235,7 +292,18 @@ def test_main_window_starts_and_applies_frame_folder_camera_profile(qt_app, tmp_
         assert window.viewer._input_profile == "apple_log2_awg2"
         assert window.settings.color_output.isEnabled()
         assert not window.settings.input_range.isEnabled()  # frame folders have no video code range
-        assert "EXR is scene-linear" in window.settings.format.toolTip()
+        assert "EXR is always scene-linear HDR" in window.settings.format.toolTip()
+        for preset in ("opendrt_arriba", "opendrt_base", "opendrt_umbra"):
+            index = window.settings.display_mapping.findData(preset)
+            assert index >= 0
+            window.settings.display_mapping.setCurrentIndex(index)
+            qt_app.processEvents()
+            assert window.viewer._display_mapping == preset
+            assert json.loads(QSettings().value("job"))["display_mapping"] == preset
+        from gui.settings_panel import SettingsPanel
+        restored = SettingsPanel()
+        assert restored.settings().display_mapping == "opendrt_umbra"
+        restored.close()
     finally:
         if window is not None:
             window.close()
@@ -282,3 +350,45 @@ def test_completed_output_path_and_fps_survive_other_format_and_subset_render(qt
     viewer.show_view("cutout")
     assert loader.requests[-1]["sequence_fps"] == 25.0
     assert loader.requests[-1]["profile_id"] == "apple_log2_awg2"
+
+
+@pytest.mark.parametrize('cutout', [False, True])
+def test_saved_srgb_source_output_preview_honors_mapping_without_double_gamma(tmp_path, cutout):
+    from corridorkey.display_mapping import map_scene_to_display_linear
+    from corridorkey.color_utils import srgb_to_linear, linear_to_srgb
+    folder = tmp_path / 'source_encoded'
+    folder.mkdir()
+    pixels = np.full((16, 16, 4 if cutout else 3), .7, np.float32)
+    if cutout:
+        pixels[..., 3] = 1
+    assert cv2.imwrite(str(folder / 'frame.exr'), pixels)
+    source = FrameSource(folder, profile_id='srgb', cutout=cutout, display_transform='opendrt_base')
+    try:
+        shown = source.read(0)
+    finally:
+        source.close()
+    expected = linear_to_srgb(map_scene_to_display_linear(srgb_to_linear(pixels[..., :3]), 'opendrt_base'))
+    np.testing.assert_array_equal(shown, (np.clip(expected, 0, 1) * 255 + .5).astype(np.uint8))
+
+
+def test_video_srgb_source_cutout_preview_honors_saved_mapping(tmp_path):
+    import shutil
+    import subprocess
+    if not shutil.which('ffmpeg'):
+        pytest.skip('FFmpeg is required')
+    from corridorkey.display_mapping import map_scene_to_display_linear
+    from corridorkey.color_utils import srgb_to_linear, linear_to_srgb
+    path = tmp_path / 'cutout.mov'
+    pixels = np.full((16, 16, 4), 45000, dtype='<u2')
+    pixels[..., 3] = 65535
+    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba64le', '-s:v', '16x16',
+                    '-r', '24', '-i', 'pipe:0', '-c:v', 'prores_ks', '-profile:v', '4', '-pix_fmt',
+                    'yuva444p10le', str(path)], input=pixels.tobytes(), check=True)
+    source = FrameSource(path, profile_id='srgb', cutout=True, display_transform='opendrt_base')
+    try:
+        shown = source.read(0)
+    finally:
+        source.close()
+    expected = linear_to_srgb(map_scene_to_display_linear(
+        srgb_to_linear(pixels[..., :3].astype(np.float32) / 65535), 'opendrt_base'))
+    np.testing.assert_allclose(shown / 255, expected, atol=.009)

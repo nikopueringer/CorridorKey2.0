@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from dataclasses import replace
 from pathlib import Path
 from typing import Callable
@@ -70,6 +71,9 @@ class QueueRunner(QObject):
         self._stage2_sample: tuple[int, float] | None = None
         self._phase = "Starting Python"
         self.last_run_timing = ""
+        self.session_path: Path | None = None
+        self.before_start: Callable[[dict], None] | None = None
+        self._out_of_memory = False
         self._timing_timer = QTimer(self)
         self._timing_timer.setInterval(1000)
         self._timing_timer.timeout.connect(self._tick_timing)
@@ -140,9 +144,24 @@ class QueueRunner(QObject):
         settings = replace(self._settings, temp_dir=self._scratch.name)
         args = infer_args(clip, settings, clip.output_dir)
         self._buffer, self._last_line = "", ""
+        self._out_of_memory = False
         self._low_vram = self._settings.low_vram and not self._settings.auto_vram
         self._keying_since = self._clock()
         self._set(clip, RUNNING, 0.0, "Starting Python")
+        if self.session_path is not None:
+            token = uuid.uuid4().hex
+            try:
+                self.before_start(dict(token=token, source=str(clip.source),
+                                       output_dir=str(clip.output_dir)))
+            except Exception as exc:
+                self._remove_scratch(clip)
+                self._finish_clip_timing(clip, FAILED)
+                self._set(clip, FAILED, 0.0, f"Could not save queue before starting: {exc}")
+                self._finish_run()
+                self.finished.emit()
+                return
+            args = ["-m", "gui.job_process", "--session", str(self.session_path),
+                    "--token", token, "--", *args]
         self.clip_started.emit(clip)
 
         proc = QProcess(self)
@@ -180,6 +199,9 @@ class QueueRunner(QObject):
 
     def _handle(self, line: str) -> None:
         self.log.emit(line)
+        if "out of memory" in line.lower() and any(
+                marker in line.lower() for marker in ("cuda", "mps", "torch.outofmemoryerror")):
+            self._out_of_memory = True
         if line.strip():
             self._last_line = line.strip()
         clip = self._clip
@@ -274,8 +296,15 @@ class QueueRunner(QObject):
             self._remove_scratch(clip)
             self._finish_clip_timing(clip, FAILED)
             self._set(clip, FAILED, clip.progress,
-                      self._last_line or f"infer.py exited with code {exit_code}")
+                      ("GPU memory exhausted. Select GPU memory → Auto, or reduce the window."
+                       if self._out_of_memory else self._last_line or f"infer.py exited with code {exit_code}"))
         self._timing_timer.stop()
+        if self._out_of_memory:
+            self.log.emit("Queue paused after GPU out-of-memory. Adjust GPU memory settings, "
+                          "then use Run again on the failed clip and Run queue.")
+            self._finish_run()
+            self.finished.emit()
+            return
         self._start_next()
 
     def _on_error(self, error: QProcess.ProcessError) -> None:

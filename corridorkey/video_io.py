@@ -20,6 +20,7 @@ import torch
 
 from . import color_utils as cu
 from .camera_video import CameraVideoReader, read_frame_dir_codes
+from .media_probe import positive_fps, probe_video
 
 
 @dataclass
@@ -267,11 +268,13 @@ def probe_video_meta(video_path: str, *, num_frames: int, shape_quantum: int,
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         raise RuntimeError(f"Could not open video: {video_path}")
-    native_fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+    native_fps = positive_fps(cap.get(cv2.CAP_PROP_FPS))
     w_native = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     h_native = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     n_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     cap.release()
+    if native_fps is None:
+        native_fps = positive_fps(probe_video(video_path).fps) or 24.0
     if decoded_frame_count is not None:
         if decoded_frame_count <= 0:
             raise ValueError("decoded frame count must be positive")
@@ -871,7 +874,8 @@ def taper_weights(Tc: int, overlap: int, *, is_first: bool, is_last: bool,
 class ThreadedVideoWriter(_QueuedWriter):
     def __init__(self, path: str, fps: float, size: tuple[int, int],
                  cfg: WriterConfig, *, maxsize: int = 2, channels: int = 3,
-                 color_trc: str | None = None, tag_color: bool = True):
+                 color_trc: str | None = None, tag_color: bool = True,
+                 prores: bool = False):
         self.path = path
         self.fps = float(fps)
         self.size = size
@@ -880,6 +884,7 @@ class ThreadedVideoWriter(_QueuedWriter):
         self.channels = channels
         self.color_trc = color_trc
         self.tag_color = bool(tag_color)
+        self.prores = bool(prores) or channels == 4
         self.proc = None
         self.written_frames = 0
         self._init_queue(maxsize)
@@ -899,11 +904,12 @@ class ThreadedVideoWriter(_QueuedWriter):
             "-an"
         ]
         
-        if self.channels == 4:
+        if self.prores:
             cmd.extend([
                 "-c:v", "prores_ks",
                 "-profile:v", "4",
-                "-pix_fmt", "yuva444p10le"
+                "-pix_fmt", "yuva444p10le" if self.channels == 4 else "yuv444p10le",
+                "-alpha_bits", "16" if self.channels == 4 else "0",
             ])
         else:
             cmd.extend([

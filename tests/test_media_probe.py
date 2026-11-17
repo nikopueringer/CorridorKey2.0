@@ -52,6 +52,19 @@ def test_probe_rejects_variable_act_with_actionable_transcode_guidance(monkeypat
     assert "EXR frame sequence" in message
 
 
+@pytest.mark.parametrize("average", ["0/0", "nan/1", "inf/1", "-24/1", "N/A"])
+def test_probe_uses_nominal_rate_when_average_is_invalid(monkeypatch, tmp_path, average):
+    path = tmp_path / "unknown-average.mov"
+    path.touch()
+    completed = subprocess.CompletedProcess([], 0, json.dumps({"streams": [{
+        "width": 64, "height": 48, "avg_frame_rate": average,
+        "r_frame_rate": "24000/1001",
+    }]}), "")
+    monkeypatch.setattr(media_probe.shutil, "which", lambda _: "/bin/ffprobe")
+    monkeypatch.setattr(media_probe.subprocess, "run", lambda *a, **k: completed)
+    assert media_probe.probe_video(path).fps == pytest.approx(24000 / 1001)
+
+
 def test_decoded_count_cache_tracks_source_replacement(monkeypatch, tmp_path):
     source = tmp_path / "clip.mov"
     source.touch()

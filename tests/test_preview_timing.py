@@ -535,7 +535,8 @@ def test_exact_count_cache_overrides_underreported_container_metadata(monkeypatc
         source.close()
 
 
-def test_playback_timer_uses_first_loaded_video_fps(app, tmp_path):
+@pytest.mark.parametrize("invalid_fps", [float("nan"), float("inf"), -1.0, 0.0])
+def test_playback_timer_uses_first_loaded_video_fps(app, tmp_path, invalid_fps):
     class StubLoader(QObject):
         loaded = Signal(str, int, int, float, object)
         failed = Signal(str, str)
@@ -561,6 +562,54 @@ def test_playback_timer_uses_first_loaded_video_fps(app, tmp_path):
         assert viewer.metadata_label.text() == "2 × 2 · 50 fps · 10 frames · 0.20 s"
         assert viewer._timer.isActive()
         assert viewer._timer.interval() == 20
+
+        viewer._on_loaded(str(source), 1, 10, invalid_fps,
+                          QImage(2, 2, QImage.Format.Format_RGB888))
+        assert viewer.metadata_label.text() == "2 × 2 · 50 fps · 10 frames · 0.20 s"
+        assert viewer._timer.isActive()
+        assert viewer._timer.interval() == 20
     finally:
         viewer.close()
         app.processEvents()
+
+
+@pytest.mark.parametrize("reported_fps", [float("nan"), float("inf"), -1.0, 0.0, 24000 / 1001])
+def test_invalid_capture_fps_uses_probe_for_both_preview_and_render(monkeypatch, tmp_path, reported_fps):
+    from corridorkey import video_io
+
+    class Capture:
+        def isOpened(self):
+            return True
+
+        def get(self, prop):
+            return {frames.cv2.CAP_PROP_FPS: reported_fps,
+                    frames.cv2.CAP_PROP_FRAME_COUNT: 10,
+                    frames.cv2.CAP_PROP_FRAME_WIDTH: 64,
+                    frames.cv2.CAP_PROP_FRAME_HEIGHT: 48}[prop]
+
+        def release(self):
+            pass
+
+    path = tmp_path / "invalid-rate.mov"
+    path.touch()
+    probe = SimpleNamespace(fps=25.0)
+    monkeypatch.setattr(frames, "validate_video", lambda _path: probe)
+    monkeypatch.setattr(video_io, "probe_video", lambda _path: probe)
+    monkeypatch.setattr(frames.cv2, "VideoCapture", lambda _path: Capture())
+    # A committed revision avoids an independent count scan on this synthetic file.
+    source = frames.FrameSource(path, manifest_entry={"frame_count": 10, "native_fps": float("inf")})
+    try:
+        meta = video_io.probe_video_meta(str(path), num_frames=-1, shape_quantum=16,
+                    native_resolution=True, start_mode="begin", seed=0, model_scale=1.0,
+                    linear_brightness=1.0, linear_contrast=1.0, linear_contrast_pivot=.18)
+        expected = reported_fps if np.isfinite(reported_fps) and reported_fps > 0 else 25.0
+        assert source.fps == meta["native_fps"] == expected
+    finally:
+        source.close()
+
+    # An output's valid saved rate remains authoritative even when capture is broken.
+    source = frames.FrameSource(path, manifest_entry={"frame_count": 10, "native_fps": 30.0})
+    try:
+        assert source.fps == 30.0
+    finally:
+        source.close()

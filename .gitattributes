@@ -1,0 +1,3 @@
+# Keep the pinned upstream DCTL byte-identical to its verified SHA-256,
+# including its original whitespace and line endings.
+third_party/opendrt/OpenDRT.dctl -text -whitespace

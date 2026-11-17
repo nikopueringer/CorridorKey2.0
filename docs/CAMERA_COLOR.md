@@ -16,6 +16,71 @@ The existing signed-asinh model encoding preserves negative values and HDR
 highlights. Only foundation-model proxies and display previews are limited to
 SDR sRGB. No sampled camera LUT is used.
 
+### Preview and output mapping (experimental OpenDRT integration)
+
+**Display mapping → Preset** offers the original **OpenDRT 1.1.0** Look presets:
+Base, Standard, Arriba, Sylvan, Colorful, Aery, Dystopic and Umbra, plus **Legacy
+clip** for the previous display conversion. The choice is saved between sessions. Base is the
+default and disables most preferential colour adjustments; it is not claimed
+to be identical to DaVinci CST or completely appearance-neutral. Standard uses
+the author's hue/purity adjustments. Disable **View transform** to see camera
+code values without the camera decode or mapping.
+
+Input preview: camera codes → analytic camera decode → signed linear Rec.709
+→ OpenDRT → display-linear Rec.709 → IEC sRGB. Display mapping can also be
+applied to working-RGB video exports before clipping or quantization. It never
+changes EXR pixels: working-RGB EXR remains scene-linear HDR. No OpenDRT is
+applied to the model input or its foundation proxies. The model's original
+signed-asinh HDR contract stays unchanged.
+
+**Apply to output** selects the scope:
+
+- **SDR video + checker** (GUI default): maps processed working-RGB videos and
+  video checker previews. Foreground/cutout EXRs always keep scene-linear HDR
+  values, even when this option is selected.
+- **Preview only**: leaves exported pixels on the previous conversion path.
+
+Alpha is never mapped. **Processed · camera profile** converts model predictions
+back into the camera gamut/log. **Original RGB + new alpha** preserves decoded
+source RGB values in EXR, without camera re-encoding, despill, or display mapping.
+This preserves decoded pixel values, not the compressed source bitstream or its
+container. Video source-colour output is re-encoded, clipped/quantized as needed,
+and lossy. Checker previews may be mapped when written as video; EXR checkers
+remain unmapped.
+OpenDRT cannot be analytically undone to reconstruct original camera exposure.
+The checker is composed after mapping the foreground, in display-linear light,
+so its background and transparency are not put through a second tone curve.
+
+The original pinned DCTL is compiled directly with a small CPU adapter. All look
+presets use upstream's 100-nit **sRGB Display** setting, retaining each look's
+creative-white and tone choices. Upstream's display encoding is power 2.2; the
+adapter removes that encoding with **2.2** to obtain display-linear RGB. The app
+then uses its existing IEC sRGB transfer for video and GUI. This preserves the
+intended linear display appearance without
+mislabeling power-2.2 code values as IEC sRGB. The JSON records each output's
+preset, whether mapping was baked, and its scene/display/source interpretation.
+Output previews honor that saved interpretation and never tone-map baked RGB
+again. Saved source-profile or HDR working outputs receive the recorded mapping
+only for viewing.
+
+CLI scripts retain legacy rendering by default. Select, for example,
+`--display_mapping opendrt_base --mapping_output sdr` to map working RGB video
+outputs. The legacy API value `all` is normalized to `sdr`; the CLI and GUI do
+not offer it. EXR is never display-mapped. The GUI enables the selected mapping
+for clips with explicit camera profiles.
+
+Build the local CPU adapter with `venv/bin/python scripts/build_opendrt.py` on
+Linux, or the environment's Python on Apple Silicon with Xcode Command Line
+Tools. The setup/package scripts include this step. Missing or stale native
+libraries produce an explicit error; **Legacy clip** remains available.
+
+OpenDRT and its CPU adapter retain **GPLv3**, with the original source and license
+under `third_party/opendrt/`. This experimental integration is submitted for
+upstream review; compatibility with CorridorKey's separate restrictive license
+remains unresolved. Maintainers need to resolve the licensing requirements
+before merging or releasing combined packages. Neither this contribution nor
+separating files or dynamic loading is claimed to resolve that issue.
+
 Before rendering camera-profile video or original-RGB outputs, a decode-only
 pass counts the frames FFmpeg actually returns. MP4 edit lists can make the
 container's sample count larger than the playable frame count. The decoded
@@ -35,18 +100,44 @@ non-constant-luminance matrix to be tagged correctly.
 ## Output choices
 
 - **Processed working colour** keeps the existing output convention: display
-  previews in sRGB, EXR in linear Rec.709 primaries, and the existing cutout
-  display/linear choice.
+  previews in sRGB, EXR in linear Rec.709 primaries, and a shared video RGB
+  encoding choice for Foreground and Cutout.
 - **Processed camera colour** transforms predicted foreground back through the
   inverse gamut matrix and the selected camera's encoding function. Despill
   modifies the foreground before this conversion. This is not restoration of
   RGB altered by inference or despill.
 - **Original RGB + new alpha** takes native-resolution decoded source RGB and
-  attaches the predicted matte. RGB bypasses model reconstruction and despill.
+  attaches the predicted matte. RGB bypasses model reconstruction, despill,
+  camera re-encoding, and display mapping. This preserves decoded pixel values,
+  not the compressed source bitstream.
   Transparent pixels can retain background colour; this mode is useful when
   the original plate must retain its colour for compositing downstream.
-  This mode requires EXR and automatically uses 32-bit float pixels, including
-  for Legacy inputs, so adjacent decoded 16-bit source codes remain distinct.
+  EXR output automatically uses 32-bit float pixels, including for Legacy inputs,
+  so adjacent decoded 16-bit source codes remain distinct. Video output keeps the
+  source colour encoding but clips values to [0, 1], quantizes them and applies
+  lossy compression. Choose float EXR when exact decoded RGB values matter.
+
+Foreground and Cutout share exactly the same processed RGB and selected despill;
+Cutout additionally carries straight alpha. Despill is computed once in working
+linear light before output encoding. Set it to zero for the unmodified model
+foreground. Original RGB mode bypasses despill entirely. Separate lossy video
+encoders can introduce small differences between decoded FG and Cutout files.
+The video RGB encoding control applies to both outputs (`--video_rgb_linear`,
+with `--cutout_linear` retained as a compatibility alias); Alpha remains linear,
+and Checker is always sRGB when saved as video. Without mapping, video checker
+compositing uses the same range-limited foreground as the exported video.
+
+**Result format** offers ProRes 4444 MOV, EXR, or the existing mixed video mode
+(H.264 for RGB/matte and ProRes 4444 for Cutout). ProRes Cutout carries straight
+alpha; Foreground and Alpha are separate RGB/matte files. **Checker preview**
+defaults to H.264 MP4 independently of the result format, so an EXR master does
+not force a second EXR sequence just for review. Select **Same as result** to
+write the checker in the master format instead. In the CLI, use
+`--output_format prores` and/or `--preview_format video`; the CLI preview default
+is `match` to preserve existing scripts.
+
+Original/source output from Legacy scene-linear image sequences still requires
+EXR. Use processed working colour for display-encoded video from these plates.
 
 Alpha remains straight and linear. It is never logarithmically encoded.
 Checker previews are display previews, not camera-log deliverables.
@@ -54,18 +145,41 @@ Checker previews are display previews, not camera-log deliverables.
 Float EXR is the fidelity option for source-colour outputs. Half EXR and video
 encoding reduce precision; ProRes is lossy. Source-colour EXR is explicitly
 encoded in the selected camera profile, unlike the default linear EXR output.
-The colour sidecar in the output root records each output's generation-relative
-path, interpretation, frame count and FPS. Keep the output root together so the
-viewer can display old results using their saved profile, even after the clip's
-current selection changes. Set the same input
-colour space explicitly when importing source-colour outputs into another app.
+The colour sidecar in the output root records each output's relative path,
+interpretation, frame count and FPS. Keep it with the outputs so the viewer uses
+their saved profiles, even after the clip's current selection changes. Set the
+same input colour space explicitly when importing source-colour outputs into
+another app.
 
-Each successful run writes a new directory under `renders/` and publishes all
-selected outputs together by atomically updating that sidecar. Cancelled or
-failed work does not replace the previous result. Rerendering only Alpha keeps
-the last completed Cutout and its own profile/FPS. Previous completed generations
-are retained; they are not automatically deleted while another app may use them.
-Interrupted runs may leave hidden `.staging/` directories, which the viewer ignores.
+New results are ordinary files directly inside `out_<clip>`, such as
+`clip_cutout.mov` and `clip_checker.mp4`. EXR frames are one level below, in
+`clip_alpha_exr/`, `clip_fg_exr/` or `clip_cutout_exr/`. No symbolic or hard links
+are created, and new runs do not accumulate hidden completed generations.
+Individual movies and EXR folders can be copied normally. Checker names no longer
+include the despill amount. Render settings are kept per output in the existing
+`clip_color.json`, instead of writing a separate `settings.txt`; subset renders
+retain the settings of outputs that were not rerendered.
+
+A run first writes to a temporary hidden staging directory. Under an output lock,
+publication temporarily backs up replaced outputs, installs the finished files,
+and updates the JSON. The backup and journal are removed after completion.
+Cancelled or failed work preserves the last committed result; a journal recovers
+an interrupted publication on the next read or render. This protects against
+process interruption, not all filesystem or power-loss failures. External apps
+should open outputs after rendering finishes: replacing several ordinary paths
+is not an atomic operation for programs that do not use this lock.
+
+Rerendering only Alpha keeps the last completed Cutout and its own profile/FPS.
+The app checks per-output revisions to avoid previewing replaced files with old
+metadata. Existing user files outside the previous manifest are never overwritten.
+Historical `renders/` and `.corridorkey-renders/` outputs remain readable and are
+not automatically deleted; rerendered outputs use the new flat layout.
+The empty hidden `.corridorkey.lock` is used for concurrent-write protection.
+Interrupted inference may leave hidden `.staging/` folders without a publication
+journal. New stages hold a process lease: the next read or render reclaims them
+after that process exits, while active renders remain untouched. Old stages
+without a lease are retained because their ownership cannot be established.
+Incomplete renders are never presented as completed results.
 
 New desktop output folders include a stable source identifier, so two files named
 `shot.mov` or `shot.mov` and `shot.mp4` cannot overwrite each other's results.

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from collections import OrderedDict
+from contextlib import nullcontext
 import shutil
 import subprocess
 import threading
@@ -16,9 +17,10 @@ from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QImage
 
 from .clips import frame_files
-from corridorkey.media_probe import validate_video
+from corridorkey.media_probe import positive_fps, validate_video
 from corridorkey.camera_color import PROFILES, decode_to_working
 from corridorkey.camera_video import CameraVideoReader, read_frame_dir_codes
+from corridorkey.outputs import output_read_guard, validate_output_revision
 
 _MAX_OPEN = 6
 _CUTOUT_CACHE_BYTES = 32 * 1024 * 1024
@@ -84,11 +86,22 @@ def to_rgb8(img: np.ndarray, linear_float: bool) -> np.ndarray:
     return np.ascontiguousarray(out[:, :, ::-1])
 
 
-def _camera_display8(rgb_codes: np.ndarray, profile_id: str, transform: bool) -> np.ndarray:
-    """Camera RGB codes to display RGB8; clipping happens only for display."""
+def _camera_display8(rgb_codes: np.ndarray, profile_id: str,
+                     transform: bool | str) -> np.ndarray:
+    """Camera RGB codes to display RGB8. True retains the legacy display path.
+
+    Named OpenDRT transforms map scene-referred input/output previews; already
+    mapped exports request True and only receive their transfer encoding.
+    """
     if transform:
-        linear = decode_to_working(rgb_codes, profile_id)
-        rgb = _srgb_encode(linear)
+        linear = (_srgb_decode(rgb_codes) if profile_id == "srgb" else
+                  rgb_codes if profile_id == "linear_rec709" else
+                  decode_to_working(rgb_codes, profile_id))
+        if isinstance(transform, str) and transform != "legacy":
+            from corridorkey.display_mapping import map_scene_to_display_linear
+            rgb = _srgb_encode(map_scene_to_display_linear(linear, transform))
+        else:
+            rgb = _srgb_encode(linear)
     else:
         rgb = rgb_codes
     return np.ascontiguousarray((np.clip(rgb, 0, 1) * 255 + .5).astype(np.uint8))
@@ -103,24 +116,28 @@ def _camera_codes_from_bgr(img: np.ndarray) -> np.ndarray:
     return rgb.astype(np.float32, copy=False)
 
 
-def _linear_display8(img: np.ndarray) -> np.ndarray:
+def _linear_display8(img: np.ndarray, transform: bool | str = True) -> np.ndarray:
     """Interpret integer or float BGR pixels as linear Rec.709 for display."""
     rgb = _camera_codes_from_bgr(img)
+    if isinstance(transform, str) and transform != "legacy":
+        from corridorkey.display_mapping import map_scene_to_display_linear
+        rgb = map_scene_to_display_linear(rgb, transform)
     return np.ascontiguousarray((np.clip(_srgb_encode(rgb), 0, 1) * 255 + .5).astype(np.uint8))
 
 
-def _camera_checker8(img: np.ndarray, profile_id: str) -> np.ndarray:
+def _camera_checker8(img: np.ndarray, profile_id: str, transform: bool | str = True) -> np.ndarray:
     codes = _camera_codes_from_bgr(img)
     working = decode_to_working(codes, profile_id)
     alpha = (img[:, :, 3].astype(np.float32) / (np.iinfo(img.dtype).max
              if np.issubdtype(img.dtype, np.integer) else 1.0)
              if img.ndim == 3 and img.shape[2] >= 4 else np.ones(img.shape[:2], np.float32))
     linear_bgra = np.dstack((working[:, :, ::-1], alpha))
-    return to_cutout_checker8(linear_bgra, linear=True)
+    return to_cutout_checker8(linear_bgra, linear=True, display_transform=transform)
 
 
 def to_cutout_checker8(img: np.ndarray, checker_size: int = 16, linear: bool = False,
-                       source_transfer: str | None = None) -> np.ndarray:
+                       source_transfer: str | None = None,
+                       display_transform: bool | str = True) -> np.ndarray:
     """Composite a straight-alpha cutout over a checker in linear light.
 
     By default, integer cutouts are display-coded sRGB and floating point EXRs
@@ -150,6 +167,9 @@ def to_cutout_checker8(img: np.ndarray, checker_size: int = 16, linear: bool = F
         foreground = bgr.astype(np.float32) / scale
         if source_transfer == "srgb" or (source_transfer is None and integer and not linear):
             foreground = _srgb_decode(foreground)
+        if isinstance(display_transform, str) and display_transform != "legacy":
+            from corridorkey.display_mapping import map_scene_to_display_linear
+            foreground = map_scene_to_display_linear(foreground[..., ::-1], display_transform)[..., ::-1]
         row = np.arange(top, bottom, dtype=np.uint32)[:, None] // checker_size
         light = ((row + columns) & 1) == 0
         checker = np.where(light[:, :, None], 0.72, 0.48).astype(np.float32)
@@ -164,8 +184,8 @@ class FrameSource:
 
     def __init__(self, path: Path, linear_float: bool = True, cutout: bool = False,
                  sequence_fps: float = 24.0, cutout_linear: bool = False,
-                 profile_id: str = "legacy", display_transform: bool = True,
-                 input_range: str = "auto"):
+                 profile_id: str = "legacy", display_transform: bool | str = True,
+                 input_range: str = "auto", *, manifest_entry: dict | None = None):
         self.path = Path(path)
         self.linear_float = linear_float
         self.cutout = cutout
@@ -190,19 +210,31 @@ class FrameSource:
         self._count_scan_finished = threading.Event()
         self._identity = None
         if self.files is None:
-            validate_video(self.path)
+            video_info = validate_video(self.path)
             self._identity = _video_identity(self.path)
             self.cap = cv2.VideoCapture(str(self.path))
             if not self.cap.isOpened():
                 raise OSError(f"Cannot open {self.path.name}")
-            self.count = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
-            self.fps = float(self.cap.get(cv2.CAP_PROP_FPS) or 24.0)
+            reported_count = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            reported_fps = (positive_fps(self.cap.get(cv2.CAP_PROP_FPS))
+                            or positive_fps(getattr(video_info, "fps", None)) or 24.0)
+            manifest_count = manifest_entry.get("frame_count") if manifest_entry else None
+            manifest_fps = manifest_entry.get("native_fps") if manifest_entry else None
+            self.count = (manifest_count if isinstance(manifest_count, int) and manifest_count > 0
+                          else reported_count)
+            self.fps = positive_fps(manifest_fps) or reported_fps
             self.width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
             self.height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
             # CAP_PROP_FRAME_COUNT can include samples hidden by MP4 edit lists.
             # Count in the background so the first preview frame is still fast.
-            cached_count = _cached_exact_count(self._identity)
-            if cached_count is not None:
+            cached_count = _cached_exact_count(self._identity) if manifest_entry is None else None
+            if manifest_entry is not None:
+                # The committed manifest count is authoritative for this output
+                # revision. Do not run an ffmpeg scan against a path that may be
+                # atomically replaced after the read guard is released.
+                self.exact_count = self.count
+                self._count_scan_finished.set()
+            elif cached_count is not None:
                 self.exact_count = self.count = cached_count
                 self._count_scan_finished.set()
             elif self.path.is_file() and shutil.which("ffmpeg"):
@@ -215,8 +247,12 @@ class FrameSource:
             self._count_scan_finished.set()
             if not self.files:
                 raise OSError(f"No frames in {self.path.name}")
-            self.count = len(self.files)
-            self.fps = sequence_fps
+            manifest_count = manifest_entry.get("frame_count") if manifest_entry else None
+            manifest_fps = manifest_entry.get("native_fps") if manifest_entry else None
+            self.count = (manifest_count if isinstance(manifest_count, int) and manifest_count > 0
+                          else len(self.files))
+            self.exact_count = self.count if manifest_entry is not None else None
+            self.fps = positive_fps(manifest_fps) or positive_fps(sequence_fps) or 24.0
 
     @property
     def count_scan_finished(self) -> bool:
@@ -326,17 +362,19 @@ class FrameSource:
             image = self._read_video_cutout(index)
             if self.profile_id != "legacy":
                 if self.profile_id in PROFILES:
-                    return _camera_checker8(image, self.profile_id)
+                    return _camera_checker8(image, self.profile_id, self.display_transform)
                 transfer = "linear" if self.profile_id == "linear_rec709" else "srgb"
-                return to_cutout_checker8(image, linear=transfer == "linear", source_transfer=transfer)
+                return to_cutout_checker8(image, linear=transfer == "linear", source_transfer=transfer,
+                                         display_transform=self.display_transform)
             return to_cutout_checker8(image, linear=self.cutout_linear)
         if self.cutout and self.files is not None and self.profile_id in PROFILES and self.profile_id != "legacy":
             data = np.fromfile(str(self.files[index]), dtype=np.uint8)
             img = cv2.imdecode(data, cv2.IMREAD_UNCHANGED)
             if img is None:
                 raise OSError(f"Cannot decode frame {index + 1}")
-            return _camera_checker8(img, self.profile_id)
-        if self.profile_id in PROFILES and self.profile_id != "legacy":
+            return _camera_checker8(img, self.profile_id, self.display_transform)
+        if ((self.profile_id in PROFILES and self.profile_id != "legacy")
+                or (self.profile_id == "linear_rec709" and self.files is None)):
             if self.files is not None:
                 codes = read_frame_dir_codes(str(self.files[index]))
                 return _camera_display8(codes, self.profile_id, self.display_transform)
@@ -366,11 +404,14 @@ class FrameSource:
             return _camera_display8(codes, self.profile_id, self.display_transform)
         if self.profile_id == "linear_rec709":
             if self.cutout:
-                return to_cutout_checker8(img, linear=True)
-            return _linear_display8(img)
+                return to_cutout_checker8(img, linear=True, display_transform=self.display_transform)
+            return _linear_display8(img, self.display_transform)
         if self.profile_id in ("srgb", "matte"):
             if self.cutout:
-                return to_cutout_checker8(img, linear=False, source_transfer="srgb")
+                return to_cutout_checker8(img, linear=False, source_transfer="srgb",
+                                         display_transform=self.display_transform)
+            if self.profile_id == "srgb" and isinstance(self.display_transform, str):
+                return _camera_display8(_camera_codes_from_bgr(img), "srgb", self.display_transform)
             return to_rgb8(img, linear_float=False)
         return (to_cutout_checker8(img, linear=self.cutout_linear)
                 if self.cutout else to_rgb8(img, self.linear_float))
@@ -384,19 +425,20 @@ class FrameSource:
             return cached
         if index < self._ffmpeg_next:
             self._stop_ffmpeg()
+        high_depth = self.profile_id != "legacy" or self.cutout_linear
         if self._ffmpeg is None:
             ffmpeg = shutil.which("ffmpeg")
             if ffmpeg is None:
                 raise OSError("Cutout video preview needs ffmpeg on PATH to preserve alpha")
             self._ffmpeg = subprocess.Popen(
                 [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(self.path),
-                 "-map", "0:v:0", "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1"],
+                 "-map", "0:v:0", "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "bgra64le" if high_depth else "bgra", "pipe:1"],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
             )
             if self._interrupted.is_set():
                 self._ffmpeg.terminate()
             self._ffmpeg_next = 0
-        frame_size = self.width * self.height * 4
+        frame_size = self.width * self.height * 4 * (2 if high_depth else 1)
         requested = None
         while self._ffmpeg_next <= index:
             if self._interrupted.is_set():
@@ -412,7 +454,8 @@ class FrameSource:
             if len(raw) != frame_size:
                 self._stop_ffmpeg()
                 raise OSError(f"ffmpeg could not decode cutout frame {self._ffmpeg_next + 1}")
-            bgra = np.frombuffer(raw, dtype=np.uint8).reshape(self.height, self.width, 4).copy()
+            bgra = np.frombuffer(raw, dtype="<u2" if high_depth else np.uint8).reshape(
+                self.height, self.width, 4).copy()
             current = self._ffmpeg_next
             self._ffmpeg_next += 1
             if current == index:
@@ -508,13 +551,14 @@ class FrameLoader(QObject):
     def request(self, path: Path, index: int, linear_float: bool = True,
                 cutout: bool = False, sequence_fps: float = 24.0,
                 cutout_linear: bool = False, profile_id: str = "legacy",
-                display_transform: bool = True, input_range: str = "auto") -> None:
+                display_transform: bool | str = True, input_range: str = "auto",
+                output_revision: tuple[str, str, str, str] | None = None) -> None:
         with self._cond:
             self._generation += 1
             generation = self._generation
             self._request = (str(path), index, linear_float, cutout,
                              sequence_fps, cutout_linear, profile_id,
-                             display_transform, input_range, generation)
+                             display_transform, input_range, output_revision, generation)
             self._latest_request = self._request
             self._pending_count_failures.clear()
             self._interrupt_active_before(generation)
@@ -576,41 +620,56 @@ class FrameLoader(QObject):
 
     def _load(self, path: str, index: int, linear_float: bool, cutout: bool,
               sequence_fps: float, cutout_linear: bool, profile_id: str,
-              display_transform: bool, input_range: str, generation: int) -> None:
+              display_transform: bool | str, input_range: str,
+              output_revision: tuple[str, str, str, str] | None,
+              generation: int) -> None:
+        source = None
         try:
             if self._is_stale(generation):
                 return
-            source = self._sources.get(path)
-            identity = getattr(source, "_identity", None)
-            if (source is not None and (source.linear_float != linear_float or
-                    source.cutout != cutout or source.cutout_linear != cutout_linear or
-                    source._interrupted.is_set() or source.profile_id != profile_id or
-                    source.display_transform != display_transform or source.input_range != input_range or
-                    (identity is not None and identity != _video_identity(Path(path))))):
-                self._sources.pop(path, None)
-                self._safe_close(source)
-                source = None
-            if source is None:
-                source = self._sources[path] = FrameSource(Path(path), linear_float,
-                                                          cutout, sequence_fps, cutout_linear,
-                                                          profile_id, display_transform, input_range)
-                if len(self._sources) > _MAX_OPEN:
-                    oldest = next(iter(self._sources))
-                    self._safe_close(self._sources.pop(oldest))
-            elif source.files is not None:
-                source.fps = sequence_fps
-            set_count_callback = getattr(source, "set_count_callback", None)
-            if set_count_callback is not None:
-                set_count_callback(
-                    lambda count, p=path, g=generation: self._on_exact_count(p, g, count))
-            with self._active_lock:
-                self._active_source = source
-                self._active_generation = generation
-            if self._is_stale(generation):
-                source.interrupt()
-                return
-            index = max(0, min(index, source.count - 1))
-            rgb = source.read(index)
+            guard = (output_read_guard(Path(output_revision[0]), output_revision[1],
+                                       output_revision[2], output_revision[3])
+                     if output_revision is not None else nullcontext(None))
+            with guard as manifest_entry:
+                source = self._sources.get(path)
+                identity = getattr(source, "_identity", None)
+                if (source is not None and (source.linear_float != linear_float or
+                        source.cutout != cutout or source.cutout_linear != cutout_linear or
+                        source._interrupted.is_set() or source.profile_id != profile_id or
+                        source.display_transform != display_transform or source.input_range != input_range or
+                        getattr(source, "_output_revision", None) != output_revision or
+                        (identity is not None and identity != _video_identity(Path(path))))):
+                    self._sources.pop(path, None)
+                    self._safe_close(source)
+                    source = None
+                if source is None:
+                    frame_source_args = (Path(path), linear_float, cutout, sequence_fps,
+                                         cutout_linear, profile_id, display_transform, input_range)
+                    if manifest_entry is None:
+                        source = FrameSource(*frame_source_args)
+                    else:
+                        source = FrameSource(*frame_source_args, manifest_entry=manifest_entry)
+                    self._sources[path] = source
+                    source._output_revision = output_revision
+                    if len(self._sources) > _MAX_OPEN:
+                        oldest = next(iter(self._sources))
+                        self._safe_close(self._sources.pop(oldest))
+                elif source.files is not None and manifest_entry is None:
+                    source.fps = sequence_fps
+                if manifest_entry is None:
+                    set_count_callback = getattr(source, "set_count_callback", None)
+                    if set_count_callback is not None:
+                        set_count_callback(
+                            lambda count, p=path, g=generation: self._on_exact_count(p, g, count))
+                with self._active_lock:
+                    self._active_source = source
+                    self._active_generation = generation
+                if self._is_stale(generation):
+                    source.interrupt()
+                    return
+                index = max(0, min(index, source.count - 1))
+                rgb = source.read(index)
+            # Leave the output lock before creating/emitting the Qt snapshot.
             if self._is_stale(generation):
                 return
             h, w, _ = rgb.shape
@@ -620,8 +679,15 @@ class FrameLoader(QObject):
         except Exception as exc:  # a bad frame must not kill the loader thread
             if self._is_stale(generation):
                 return
+            if output_revision is not None:
+                try:
+                    self._check_output_revision(output_revision)
+                except Exception as stale_exc:
+                    self._failed_for_generation.emit(generation, path, str(stale_exc))
+                    return
             request = (path, index, linear_float, cutout, sequence_fps,
-                       cutout_linear, profile_id, display_transform, input_range, generation)
+                       cutout_linear, profile_id, display_transform, input_range,
+                       output_revision, generation)
             exact_count = getattr(source, "exact_count", None) if source is not None else None
             if exact_count is not None:
                 self._resolve_count_failure(request, str(exc), exact_count)
@@ -662,11 +728,17 @@ class FrameLoader(QObject):
             self._queue_count_resolution(request, message, count)
 
     def _queue_count_resolution(self, request: tuple, message: str, count: int | None) -> None:
-        (path, index, linear_float, cutout, sequence_fps, cutout_linear,
-         profile_id, display_transform, input_range, generation) = request
+        if len(request) == 10:  # tolerate older queued/test request snapshots
+            (path, index, linear_float, cutout, sequence_fps, cutout_linear,
+             profile_id, display_transform, input_range, generation) = request
+            output_revision = None
+        else:
+            (path, index, linear_float, cutout, sequence_fps, cutout_linear,
+             profile_id, display_transform, input_range, output_revision, generation) = request
         if count is not None and count > 0 and index >= count:
             self._request = (path, count - 1, linear_float, cutout, sequence_fps,
                              cutout_linear, profile_id, display_transform, input_range,
+                             output_revision,
                              generation)
             self._cond.notify()
         else:
@@ -675,6 +747,13 @@ class FrameLoader(QObject):
     def _deliver_loaded(self, generation: int, path: str, index: int, count: int,
                         fps: float, image: QImage) -> None:
         if not self._is_stale(generation):
+            request = self._latest_request
+            if request is not None and request[-1] == generation:
+                try:
+                    self._check_output_revision(self._request_revision(request))
+                except Exception as exc:
+                    self.failed.emit(path, str(exc))
+                    return
             exact = self._delivered_exact_count
             if exact is not None and exact[:2] == (generation, path):
                 count = exact[2]
@@ -691,12 +770,35 @@ class FrameLoader(QObject):
 
     def _deliver_failed(self, generation: int, path: str, message: str) -> None:
         if not self._is_stale(generation):
+            request = self._latest_request
+            if request is not None and request[-1] == generation:
+                try:
+                    self._check_output_revision(self._request_revision(request))
+                except Exception as exc:
+                    message = str(exc)
             self.failed.emit(path, message)
 
     def _deliver_count(self, generation: int, path: str, count: int) -> None:
         if not self._is_stale(generation):
+            request = self._latest_request
+            if request is not None and request[-1] == generation:
+                try:
+                    self._check_output_revision(self._request_revision(request))
+                except Exception:
+                    return
             self._delivered_exact_count = generation, path, count
             self.count_corrected.emit(path, count)
+
+    @staticmethod
+    def _request_revision(request: tuple) -> tuple[str, str, str, str] | None:
+        return request[-2] if len(request) > 10 else None
+
+    @staticmethod
+    def _check_output_revision(revision: tuple[str, str, str, str] | None) -> None:
+        if revision is None:
+            return
+        root, clip_name, key, txid = revision
+        validate_output_revision(Path(root), clip_name, key, txid)
 
     def _is_stale(self, generation: int) -> bool:
         with self._cond:

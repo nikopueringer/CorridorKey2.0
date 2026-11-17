@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QRectF, QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPalette, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -117,6 +117,7 @@ class _StatusDelegate(QStyledItemDelegate):
 
 class ClipList(QTreeWidget):
     open_folder = Signal(object)  # Clip
+    changed = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -145,6 +146,18 @@ class ClipList(QTreeWidget):
         items = sorted(self.selectedItems(), key=self.indexOfTopLevelItem)
         return [item.data(0, CLIP_ROLE) for item in items]
 
+    def replace_clips(self, clips: list[Clip], selected_sources: list[str]) -> None:
+        """Replace a validated idle queue without exposing a partially loaded list."""
+        selected = set(selected_sources)
+        with QSignalBlocker(self):
+            self.clear()
+            self._items.clear()
+            self.add(clips)
+            for clip, item in self._items.items():
+                item.setSelected(str(clip.source) in selected)
+        self.changed.emit()
+        self.itemSelectionChanged.emit()
+
     def next_queued(self) -> Clip | None:
         return next((clip for clip in self.clips() if clip.status == QUEUED), None)
 
@@ -163,6 +176,8 @@ class ClipList(QTreeWidget):
             self._items[clip] = item
             self.refresh(clip)
             added.append(clip)
+        if added:
+            self.changed.emit()
         return added
 
     def refresh(self, clip: Clip) -> None:
@@ -188,13 +203,18 @@ class ClipList(QTreeWidget):
         if clip.status != RUNNING:
             clip.status, clip.progress, clip.detail = QUEUED, 0.0, ""
             self.refresh(clip)
+            self.changed.emit()
 
     def remove_selected(self) -> None:
+        changed = False
         for clip in self.selected_clips():
             if clip.status == RUNNING:
                 continue
             item = self._items.pop(clip)
             self.takeTopLevelItem(self.indexOfTopLevelItem(item))
+            changed = True
+        if changed:
+            self.changed.emit()
 
     def _menu(self, pos) -> None:
         clips = self.selected_clips()

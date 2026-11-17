@@ -87,28 +87,37 @@ def main():
     ap.add_argument("--frame_dir_fps", type=float, default=24.0)
     ap.add_argument("--input_color_space", default="legacy",
                     help="Camera log/gamut profile ID, or legacy (default).")
+    from corridorkey.display_mapping import PRESETS
+    ap.add_argument("--display_mapping", choices=("legacy", *PRESETS), default="legacy",
+                    help="Display transform for working RGB exports and previews.")
+    ap.add_argument("--mapping_output", choices=("off", "sdr"), default="sdr",
+                    help="sdr maps working RGB video and video checker previews; EXR is never display-mapped. "
+                         "Source RGB and camera-log outputs are never tone-mapped.")
     ap.add_argument("--color_output",
                     choices=("processed_working", "processed_source", "source_rgb"),
                     default="processed_working",
-                    help="Output RGB policy; source_rgb requires EXR and uses float precision.")
+                    help="Output RGB policy; source_rgb bypasses RGB processing. EXR uses float precision; video is clipped/quantized and lossy.")
     ap.add_argument("--input_range", choices=("auto", "full", "legal"),
                     default="auto",
                     help="Video signal range override passed to FFmpeg camera decode.")
     ap.add_argument("--frame_dir_linear", action="store_true",
                     help="Treat frame-directory inputs as scene-linear RGB.")
-    ap.add_argument("--cutout_linear", action="store_true",
-                    help="Export cutout as straight linear RGB instead of straight sRGB.")
+    ap.add_argument("--video_rgb_linear", "--cutout_linear", dest="cutout_linear", action="store_true",
+                    help="Export both working Foreground and Cutout video RGB as linear instead of sRGB; alpha stays straight.")
     ap.add_argument("--despill_strength", type=float, default=0.5,
                     help="Despill strength from 0.0 (none) to 1.0 (full). Default: 0.5.")
     ap.add_argument("--linear_brightness", type=float, default=1.0)
     ap.add_argument("--linear_contrast", type=float, default=1.0)
     ap.add_argument("--linear_contrast_pivot", type=float, default=0.18)
-    ap.add_argument("--output_format", choices=("video", "exr"),
+    ap.add_argument("--output_format", choices=("video", "prores", "exr"),
                     default="video",
-                    help=("video: ffmpeg-encoded preview videos (display-"
-                          "referred, clipped to [0,1]). exr: unclamped scene-"
+                    help=("video: configured MP4 codec plus ProRes 4444 cutout. "
+                          "prores: ProRes 4444 MOV for all selected outputs. "
+                          "Video is clipped to [0,1]. exr: unclamped scene-"
                           "linear OpenEXR image sequences (full HDR float), "
                           "or source-encoded RGB with a source color policy."))
+    ap.add_argument("--preview_format", choices=("video", "match"), default="match",
+                    help="Checker preview only: video writes MP4 independently of output_format; match retains the main format (CLI default).")
     ap.add_argument("--exr_dtype", choices=("half", "float"), default="half",
                     help="EXR pixel type for --output_format exr. Default: half.")
     ap.add_argument("--ffmpeg_bin", default="ffmpeg")
@@ -187,12 +196,15 @@ def main():
         linear_contrast_pivot=args.linear_contrast_pivot,
         frame_dir_fps=args.frame_dir_fps,
         input_color_space=args.input_color_space,
+        display_mapping=args.display_mapping,
+        mapping_output=args.mapping_output,
         color_output=args.color_output,
         input_range=args.input_range,
         frame_dir_linear=args.frame_dir_linear,
         cutout_linear=args.cutout_linear,
         despill_strength=args.despill_strength,
         output_format=args.output_format,
+        preview_format=args.preview_format,
         exr_dtype=args.exr_dtype,
     )
     infer_cfg.validate()

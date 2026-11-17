@@ -163,6 +163,17 @@ def test_apple_silicon_gpu_label_has_no_fabricated_memory_telemetry(monkeypatch)
     assert gpu.GpuMonitor.status_text() == "Apple Silicon · MPS"
 
 
+def test_closed_gpu_monitor_ignores_queued_initial_poll(app):
+    monitor = gpu.GpuMonitor()
+    monitor.shutdown()
+    try:
+        monitor._poll()  # A pending singleShot may be delivered after window.close().
+        app.processEvents()
+        assert monitor._proc is None
+    finally:
+        monitor.shutdown()
+
+
 def test_cutout_preview_composites_straight_alpha_in_linear_light():
     import numpy as np
 

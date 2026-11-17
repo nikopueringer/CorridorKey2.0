@@ -22,11 +22,14 @@ ALL_OUTPUTS = ("alpha", "fg", "cutout", "checker")
 @dataclass
 class JobSettings:
     outputs: list[str] = field(default_factory=lambda: list(ALL_OUTPUTS))
-    output_format: str = "video"     # video | exr
+    output_format: str = "video"     # video | prores | exr
+    preview_format: str = "video"    # video | match (checker output only)
     exr_dtype: str = "half"          # half | float
     cutout_linear: bool = False
     color_output: str = "processed_working"
     input_range: str = "auto"
+    display_mapping: str = "opendrt_base"
+    mapping_output: str = "sdr"  # off | sdr (preview and optional video outputs)
     despill_strength: float = 0.5
     hint_quality: float = 0.75
     carry_hint: bool = True
@@ -48,6 +51,11 @@ class JobSettings:
     @classmethod
     def from_dict(cls, data: dict) -> "JobSettings":
         names = {f.name for f in fields(cls)}
+        data = dict(data)
+        # Persisted settings from older versions used "all" to bake mapping
+        # into EXR. The safe equivalent is the current video-only "sdr" mode.
+        if data.get("mapping_output") == "all":
+            data["mapping_output"] = "sdr"
         try:
             return cls(**{k: v for k, v in data.items() if k in names})
         except TypeError:
@@ -65,6 +73,8 @@ def infer_args(clip: Clip, s: JobSettings, output_dir: Path) -> list[str]:
     args = [str(INFER), "--input", str(clip.source), "--output_dir", str(output_dir)]
     if clip.input_color_space != "legacy":
         args += ["--input_color_space", clip.input_color_space]
+        mapping_output = "sdr" if s.mapping_output == "all" else s.mapping_output
+        args += ["--display_mapping", s.display_mapping, "--mapping_output", mapping_output]
     if s.color_output != "processed_working":
         args += ["--color_output", s.color_output]
     if clip.input_color_space != "legacy" and s.input_range != "auto" and not clip.is_frames:
@@ -78,12 +88,13 @@ def infer_args(clip: Clip, s: JobSettings, output_dir: Path) -> list[str]:
         args += ["--carry_hint_quality", f"{s.carry_hint_quality:g}"]
     else:
         args.append("--no_carry_hint")
-    output_format = "exr" if s.color_output == "source_rgb" else s.output_format
+    output_format = s.output_format
     args += ["--outputs", *s.outputs, "--output_format", output_format]
+    args += ["--preview_format", s.preview_format]
     if output_format == "exr":
         args += ["--exr_dtype", "float" if s.color_output == "source_rgb" else s.exr_dtype]
     elif s.cutout_linear:
-        args.append("--cutout_linear")
+        args.append("--video_rgb_linear")
     args += ["--despill_strength", f"{s.despill_strength:g}"]
     if clip.is_frames:
         args += ["--frame_dir_fps", f"{s.frame_dir_fps:g}"]

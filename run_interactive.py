@@ -352,10 +352,10 @@ def main():
         print(f"Selected outputs: {Colors.GREEN}{', '.join(outputs)}{Colors.RESET}")
 
         cutout_linear = False
-        if "cutout" in outputs:
-            print_subheader("Cutout Color Space & Alpha Mode")
+        if "fg" in outputs or "cutout" in outputs:
+            print_subheader("Foreground / Cutout Video RGB Encoding")
             cutout_choice = prompt_choices(
-                "Select Cutout Color Space & Alpha Mode:",
+                "Select Foreground / Cutout Video RGB Encoding:",
                 [
                     "Straight sRGB color with linear alpha (Default / Standard compatibility)",
                     "Straight linear color with linear alpha (VFX linear)"
@@ -365,7 +365,7 @@ def main():
             cutout_linear = (cutout_choice == 2)
 
         despill_strength = 0.5
-        if "cutout" in outputs or "checker" in outputs:
+        if any(name in outputs for name in ("fg", "cutout", "checker")):
             print_subheader("Despill Configuration")
             val = prompt_input(
                 "Enter despill strength [0.0 - 1.0] (0.0 is no despill, 1.0 is full despill)",
@@ -523,7 +523,7 @@ def main():
                     
             cmd.extend(["--outputs"] + outputs)
             if cutout_linear:
-                cmd.append("--cutout_linear")
+                cmd.append("--video_rgb_linear")
             cmd.extend(["--despill_strength", str(despill_strength)])
             if clip.is_dir() and frame_dir_linear:
                 cmd.append("--frame_dir_linear")
@@ -697,9 +697,9 @@ def main():
         print(f"Selected outputs: {Colors.GREEN}{', '.join(outputs)}{Colors.RESET}")
 
         cutout_linear = False
-        if "cutout" in outputs:
+        if "fg" in outputs or "cutout" in outputs:
             cutout_choice = prompt_choices(
-                "Select Cutout Color Space & Alpha Mode:",
+                "Select Foreground / Cutout Video RGB Encoding:",
                 [
                     "Straight sRGB color with linear alpha (Default / Standard compatibility)",
                     "Straight linear color with linear alpha (VFX linear)"
@@ -709,7 +709,7 @@ def main():
             cutout_linear = (cutout_choice == 2)
 
         despill_strength = 0.5
-        if "cutout" in outputs or "checker" in outputs:
+        if any(name in outputs for name in ("fg", "cutout", "checker")):
             print_subheader("Despill Configuration")
             val = prompt_input(
                 "Enter despill strength [0.0 - 1.0] (0.0 is no despill, 1.0 is full despill)",
@@ -888,7 +888,7 @@ def main():
                     
             cmd.extend(["--outputs"] + outputs)
             if cutout_linear:
-                cmd.append("--cutout_linear")
+                cmd.append("--video_rgb_linear")
             cmd.extend(["--despill_strength", str(despill_strength)])
             if is_image_seq_dir and frame_dir_linear:
                 cmd.append("--frame_dir_linear")
