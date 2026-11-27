@@ -21,7 +21,7 @@ from corridorkey.runtime import (
     load_model,
     run_inference,
 )
-from corridorkey.video_io import require_ffmpeg, validate_hann_window
+from corridorkey.video_io import none_path, require_ffmpeg, validate_hann_window
 from corridorkey.outputs import validate_destination
 from corridorkey.media_probe import validate_video, count_decoded_video_frames
 from corridorkey.device import configure_auto_memory, select_device
@@ -58,7 +58,14 @@ def main():
                     help="Runtime checkpoint (.safetensors or legacy .pt). "
                          "Defaults to weights/corridorkey_v2.safetensors.")
     ap.add_argument("--hint_first_frame", default=None,
-                    help="Optional matte image/dir; first frame only.")
+                    help="Optional matte image/dir for one reference frame "
+                         "(the first processed frame unless --hint_frame is "
+                         "given).")
+    ap.add_argument("--hint_frame", type=int, default=-1,
+                    help="0-based ABSOLUTE source frame the --hint_first_frame "
+                         "matte belongs to; it propagates forwards and "
+                         "backwards from there. Must lie inside the processed "
+                         "range. Default -1: the first processed frame.")
     ap.add_argument("--hint_video", default=None,
                     help="Optional full-frame hint video or frame directory.")
     ap.add_argument("--hint_quality", type=float, default=0.95)
@@ -88,7 +95,8 @@ def main():
                          "processes [start_frame, start_frame + num_frames); "
                          "num_frames <= 0 runs to the end. Works for videos "
                          "and frame folders and overrides --start_mode. A "
-                         "--hint_first_frame matte applies to this first frame; "
+                         "--hint_first_frame matte applies to this first frame "
+                         "unless --hint_frame says otherwise; "
                          "--hint_video is offset by the same amount. Output "
                          "frames are numbered from 0. Default -1: use --start_mode.")
     ap.add_argument("--seed", type=int, default=0)
@@ -173,6 +181,24 @@ def main():
     except ValueError as exc:
         ap.error(str(exc))
 
+    if args.hint_frame < -1:
+        ap.error(f"--hint_frame must be >= 0 (or -1 for the first frame), "
+                 f"got {args.hint_frame}")
+    if args.hint_frame >= 0:
+        if none_path(args.hint_first_frame) is None:
+            ap.error("--hint_frame needs --hint_first_frame")
+        if args.start_frame >= 0 and args.hint_frame < args.start_frame:
+            ap.error(f"--hint_frame {args.hint_frame} is before --start_frame "
+                     f"{args.start_frame}")
+        if (args.start_frame >= 0 and args.num_frames > 0
+                and args.hint_frame >= args.start_frame + args.num_frames):
+            ap.error(f"--hint_frame {args.hint_frame} is past the processed "
+                     f"range (--start_frame {args.start_frame} + --num_frames "
+                     f"{args.num_frames})")
+        if args.start_frame < 0 and args.start_mode != "begin":
+            ap.error("--hint_frame with --start_mode middle/random_middle "
+                     "needs an explicit --start_frame")
+
     require_ffmpeg(args.ffmpeg_bin)
     if not Path(args.input).is_dir():
         validate_video(args.input)
@@ -207,6 +233,7 @@ def main():
         num_frames=args.num_frames,
         start_mode=args.start_mode,
         start_frame=args.start_frame,
+        hint_frame=args.hint_frame,
         seed=args.seed,
         low_vram=args.low_vram,
         low_vram_foundation_chunk=args.low_vram_foundation_chunk,

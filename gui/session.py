@@ -19,7 +19,7 @@ from PySide6.QtCore import QLockFile, QStandardPaths
 
 from .clips import Clip, DONE, FAILED, QUEUED, RUNNING, STOPPED
 from .command import (
-    DESPILL_COLORS, DESPILL_METHODS, GLOBAL_FIELDS, MODEL_SCALE_RANGE, JobSettings, frame_range_error,
+    DESPILL_COLORS, DESPILL_METHODS, GLOBAL_FIELDS, MODEL_SCALE_RANGE, JobSettings, frame_range_error, hint_frame_error,
 )
 
 
@@ -114,6 +114,10 @@ def _clip_from_dict(data: Any) -> Clip:
     error = frame_range_error(in_frame, out_frame)
     if error:
         raise ValueError(error)
+    hint_frame = data.get("hint_frame")
+    error = hint_frame_error(hint_frame)
+    if error:
+        raise ValueError(error)
     clip_settings = None
     if data.get("settings") is not None:
         clip_settings = _settings_from_dict(data["settings"], "clip settings")
@@ -133,6 +137,7 @@ def _clip_from_dict(data: Any) -> Clip:
         settings=clip_settings,
         in_frame=in_frame,
         out_frame=out_frame,
+        hint_frame=hint_frame,
     )
 
 
@@ -190,6 +195,8 @@ def _state_to_payload(state: SessionState) -> dict[str, Any]:
             row["in_frame"] = clip.in_frame
         if clip.out_frame is not None:
             row["out_frame"] = clip.out_frame
+        if clip.hint_frame is not None:
+            row["hint_frame"] = clip.hint_frame
         # Preserve the exact live status in the file. It is normalized only
         # after a subsequent launch has acquired the session lock.
         _clip_from_dict(row)

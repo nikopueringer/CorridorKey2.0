@@ -140,6 +140,28 @@ def infer_args(clip: Clip, s: JobSettings, output_dir: Path) -> list[str]:
             args += ["--num_frames", str(out_frame - (in_frame or 0) + 1)]
     elif s.num_frames > 0:
         args += ["--num_frames", str(s.num_frames), "--start_mode", s.start_mode]
+    hint_frame = getattr(clip, "hint_frame", None)
+    if (hint_frame is not None and clip.hint_path is not None
+            and clip.hint_kind == HINT_FIRST_FRAME):
+        error = hint_frame_error(hint_frame)
+        if error:
+            raise ValueError(error)
+        if in_frame is not None or out_frame is not None:
+            first = in_frame or 0
+            last = out_frame
+        elif s.num_frames > 0:
+            if s.start_mode != "begin":
+                raise ValueError(
+                    "Set In/Out on the clip to use a hint frame with a "
+                    f"'{s.start_mode}' quick-test range")
+            first, last = 0, s.num_frames - 1
+        else:
+            first, last = 0, None
+        if hint_frame < first or (last is not None and hint_frame > last):
+            raise ValueError(
+                f"Hint frame {hint_frame + 1} is outside the rendered range "
+                f"(frames {first + 1}-{'end' if last is None else last + 1})")
+        args += ["--hint_frame", str(hint_frame)]
     return args
 
 
@@ -174,6 +196,17 @@ def frame_range_error(in_frame, out_frame) -> str:
             return f"{name} frame must be between 0 and {MAX_FRAME}"
     if in_frame is not None and out_frame is not None and out_frame < in_frame:
         return f"Out frame {out_frame} is before In frame {in_frame}"
+    return ""
+
+
+def hint_frame_error(value) -> str:
+    """Why a hint frame is unusable, or "" when it is fine (None = first frame)."""
+    if value is None:
+        return ""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return "Hint frame must be an integer"
+    if not 0 <= value <= MAX_FRAME:
+        return f"Hint frame must be between 0 and {MAX_FRAME}"
     return ""
 
 

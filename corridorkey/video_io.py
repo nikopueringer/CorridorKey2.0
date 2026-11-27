@@ -595,6 +595,17 @@ class SequentialVideoWindowReader:
             self.cache[self.next_t] = views
             self.next_t += 1
 
+    def skip_to(self, t: int):
+        """Jump forward to window-relative frame t without preprocessing."""
+        if t <= self.next_t:
+            return
+        if self.camera_reader is not None:
+            self.camera_reader.read_code_frame(self.start_frame + t - 1)
+        else:
+            self.cap.set(cv2.CAP_PROP_POS_FRAMES, self.start_frame + t)
+        self.cache.clear()
+        self.next_t = t
+
     def window(self, t0: int, t1: int):
         self._read_until(t1)
         model = torch.stack([self.cache[t][0] for t in range(t0, t1)])
@@ -626,6 +637,11 @@ class SequentialFrameDirWindowReader:
                     self.paths[self.next_t], self.meta, need_model=True)
             self.cache[self.next_t] = views
             self.next_t += 1
+
+    def skip_to(self, t: int):
+        if t > self.next_t:
+            self.cache.clear()
+            self.next_t = t
 
     def window(self, t0: int, t1: int):
         self._read_until(t1)
@@ -805,6 +821,12 @@ class SequentialHintVideoWindowReader:
             self.cache[self.next_t] = preprocess_hint_frame(frame, self.meta)
             self.next_t += 1
 
+    def skip_to(self, t: int):
+        if t > self.next_t:
+            self.cap.set(cv2.CAP_PROP_POS_FRAMES, self.start_frame + t)
+            self.cache.clear()
+            self.next_t = t
+
     def window(self, t0: int, t1: int):
         self._read_until(t1)
         hint = torch.stack([self.cache[t] for t in range(t0, t1)])
@@ -846,6 +868,11 @@ class SequentialHintFrameDirWindowReader:
             self.cache[self.next_t] = preprocess_hint_frame(frame, self.meta)
             self.next_t += 1
 
+    def skip_to(self, t: int):
+        if t > self.next_t:
+            self.cache.clear()
+            self.next_t = t
+
     def window(self, t0: int, t1: int):
         if t0 < 0 or t1 < t0 or t1 > self.n_frames:
             raise ValueError(
@@ -855,6 +882,31 @@ class SequentialHintFrameDirWindowReader:
         for old_t in [k for k in self.cache if k < t0]:
             del self.cache[old_t]
         return hint
+
+
+class RandomWindowReader:
+    """Window access in any order on top of a forward-only window reader.
+
+    Windows may start anywhere: a start past the reader's position is skipped
+    to without preprocessing, and a start before the previous window reopens
+    the reader (frames before the previous window were already evicted).
+    """
+
+    def __init__(self, factory):
+        self._factory = factory
+        self._reader = factory()
+        self._last_t0 = 0
+
+    def window(self, t0: int, t1: int):
+        if t0 < self._last_t0:
+            self._reader.close()
+            self._reader = self._factory()
+        self._reader.skip_to(t0)
+        self._last_t0 = t0
+        return self._reader.window(t0, t1)
+
+    def close(self):
+        self._reader.close()
 
 
 def make_hint_reader(path: str | None, meta: dict):

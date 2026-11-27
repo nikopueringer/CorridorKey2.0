@@ -35,11 +35,12 @@ class ClipBox(Section):
         self.where = ElidedLabel()
         self.where.setObjectName("subtle")
         self.kind = combo([("No hint", HINT_NONE),
-                           ("First-frame matte", HINT_FIRST_FRAME),
+                           ("Reference-frame matte", HINT_FIRST_FRAME),
                            ("Full hint video or folder", HINT_VIDEO)])
         self.kind.setToolTip(
             "No hint: the model picks the subject.\n"
-            "First-frame matte: white = subject on frame 1, then the model tracks it.\n"
+            "Reference-frame matte: white = subject on one frame (the first by default, "
+            "or the Hint frame below); the model tracks it forwards and backwards.\n"
             "Full hint video: a matte or roto for every frame.\n"
             "Companion files (<clip>_AlphaHint.*, <clip>FrameHint.png) are picked up on add.")
         self.path = PathEdit("Hint", pick_dir=False, file_filter=HINT_FILTER,
@@ -60,6 +61,18 @@ class ClipBox(Section):
         self.set_in_button.setToolTip("Use the viewer's current frame as the first frame.")
         self.set_out_button = QPushButton("Set Out")
         self.set_out_button.setToolTip("Use the viewer's current frame as the last frame.")
+        self.hint_spin = QSpinBox()
+        self.hint_spin.setRange(0, 10_000_000)
+        self.hint_spin.setSpecialValueText("First")
+        self.hint_spin.setToolTip("Frame the reference matte belongs to (1-based, as the viewer "
+                                  "counts). First = the first frame of the rendered range.")
+        self.set_hint_button = QPushButton("Set")
+        self.set_hint_button.setToolTip("Use the viewer's current frame as the matte's frame.")
+        hint_frame = QWidget()
+        hint_row = QHBoxLayout(hint_frame)
+        hint_row.setContentsMargins(0, 0, 0, 0)
+        hint_row.addWidget(self.hint_spin)
+        hint_row.addWidget(self.set_hint_button)
         frames = QWidget()
         row = QHBoxLayout(frames)
         row.setContentsMargins(0, 0, 0, 0)
@@ -70,6 +83,7 @@ class ClipBox(Section):
         self.form.addRow("Camera input", self.input_color)
         self.form.addRow("Alpha hint", self.kind)
         self.form.addRow(self.path)
+        self.form.addRow("Hint frame", hint_frame)
         self.form.addRow("Frames", frames)
         self.estimate = QLabel()
         self.estimate.setObjectName("subtle")
@@ -85,12 +99,15 @@ class ClipBox(Section):
         self.out_spin.valueChanged.connect(lambda _v: self._on_frames_edit("out"))
         self.set_in_button.clicked.connect(lambda: self._set_from_viewer(self.in_spin))
         self.set_out_button.clicked.connect(lambda: self._set_from_viewer(self.out_spin))
+        self.hint_spin.valueChanged.connect(lambda _v: self._on_hint_frame_edit())
+        self.set_hint_button.clicked.connect(lambda: self._set_from_viewer(self.hint_spin))
         self.set_clips([])
 
     def set_clips(self, clips: list[Clip]) -> None:
         self._clips = [clip for clip in clips if clip.status != RUNNING]
         self._clip = self._clips[0] if len(self._clips) == 1 else None
-        for widget in (self.kind, self.path, self.input_color, self.in_spin, self.out_spin):
+        for widget in (self.kind, self.path, self.input_color, self.in_spin, self.out_spin,
+                       self.hint_spin):
             widget.blockSignals(True)
         self._loading = True
         if self._clip is None:
@@ -101,6 +118,7 @@ class ClipBox(Section):
             self.path.setText("")
             self.in_spin.setValue(0)
             self.out_spin.setValue(0)
+            self.hint_spin.setValue(0)
             selected_profiles = {clip.input_color_space for clip in self._clips}
             if len(selected_profiles) == 1:
                 select(self.input_color, next(iter(selected_profiles)))
@@ -116,8 +134,10 @@ class ClipBox(Section):
             select(self.input_color, clip.input_color_space)
             self.in_spin.setValue(0 if clip.in_frame is None else clip.in_frame + 1)
             self.out_spin.setValue(0 if clip.out_frame is None else clip.out_frame + 1)
+            self.hint_spin.setValue(0 if clip.hint_frame is None else clip.hint_frame + 1)
         self._loading = False
-        for widget in (self.kind, self.path, self.input_color, self.in_spin, self.out_spin):
+        for widget in (self.kind, self.path, self.input_color, self.in_spin, self.out_spin,
+                       self.hint_spin):
             widget.blockSignals(False)
         self.refresh()
 
@@ -132,6 +152,10 @@ class ClipBox(Section):
         self.input_color.setEnabled(bool(self._clips))
         for widget in (self.in_spin, self.out_spin, self.set_in_button, self.set_out_button):
             widget.setEnabled(editable)
+        hint_editable = (editable and self.kind.currentData() == HINT_FIRST_FRAME
+                         and bool(self.path.text().strip()))
+        self.hint_spin.setEnabled(hint_editable)
+        self.set_hint_button.setEnabled(hint_editable)
 
     def _apply(self, clips: list[Clip], control: str, text: str, mutate: Callable[[], None]) -> None:
         if self.edit_handler is not None:
@@ -189,6 +213,18 @@ class ClipBox(Section):
             clip.in_frame, clip.out_frame = in_frame, out_frame
 
         self._apply([clip], "frames", "Change frame range", mutate)
+
+    def _on_hint_frame_edit(self) -> None:
+        clip = self._clip
+        if clip is None or self._loading:
+            return
+        value = self.hint_spin.value()
+        hint_frame = value - 1 if value else None
+
+        def mutate() -> None:
+            clip.hint_frame = hint_frame
+
+        self._apply([clip], "hint_frame", "Change hint frame", mutate)
 
     def _set_from_viewer(self, spin: QSpinBox) -> None:
         index = self.current_frame_provider() if self.current_frame_provider else None

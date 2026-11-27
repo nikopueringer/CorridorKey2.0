@@ -34,6 +34,7 @@ from .mps_linear import preserve_mps_linear_bias
 from .outputs import OutputSnapshot, OutputTransaction, contained_path, merge_manifest, validate_destination
 from .video_io import (
     ExrSequenceWriter,
+    RandomWindowReader,
     ThreadedVideoWriter,
     WriterConfig,
     apply_linear_adjust,
@@ -131,6 +132,9 @@ class InferenceConfig:
     # >= 0 selects the explicit range [start_frame, start_frame + num_frames)
     # (num_frames <= 0: to the end) and overrides start_mode.
     start_frame: int = -1
+    # Absolute 0-based source frame the first-frame hint matte belongs to;
+    # -1 is the first processed frame. The hint propagates both ways from it.
+    hint_frame: int = -1
     seed: int = 0
     low_vram: bool = False
     # Pick hann_chunk/hann_stride/low_vram per clip from free GPU memory.
@@ -181,6 +185,8 @@ class InferenceConfig:
         despill_mod.validate(self.despill_color, self.despill_method)
         if int(self.start_frame) < -1:
             raise ValueError(f"start_frame must be >= 0 (or -1 for auto), got {self.start_frame}")
+        if int(self.hint_frame) < -1:
+            raise ValueError(f"hint_frame must be >= 0 (or -1 for the first frame), got {self.hint_frame}")
         if self.display_mapping not in ("legacy", *PRESETS):
             raise ValueError(f"unsupported display mapping: {self.display_mapping}")
         # Older saved jobs/API callers may still request "all". Keep them
@@ -538,6 +544,18 @@ def _close_readers(*readers) -> None:
         print(f"[WARNING] Reader cleanup reported: {exc}")
 
 
+def reference_window_order(starts: list[int], chunk: int, T_all: int,
+                           hint_index: int) -> tuple[list[int], int]:
+    """Window run order for a reference frame, and the first window holding it.
+
+    Windows containing the frame run first, forward to the last window; the
+    windows before them follow in decreasing order.
+    """
+    first = next(i for i, t0 in enumerate(starts)
+                 if min(t0 + chunk, T_all) > hint_index)
+    return list(range(first, len(starts))) + list(range(first - 1, -1, -1)), first
+
+
 @torch.no_grad()
 def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
                        chunk: int, stride: int, baton_path: Path,
@@ -548,9 +566,25 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
                        foundation_paths,
                        carry_hint_from_aux: bool,
                        carry_hint_quality: float,
-                       on_baton_frames):
+                       on_baton_frames,
+                       initial_hint_index: int = 0):
+    """Stage-1 Hann windows streamed into batons.
+
+    `initial_hint_index` is the local frame the initial hint belongs to.
+    Index 0 is the historical forward-only path. For k > 0 the windows that
+    contain k run first (forward, forward carry), then the windows before them
+    in decreasing order with backward carry, and batons are written to the
+    memmap (`on_baton_frames` must be None).
+    """
     device = next(model.stage1.parameters()).device
     T_all = int(meta["num_frames"])
+    hint_k = int(initial_hint_index) if initial_hint is not None else 0
+    if not 0 <= hint_k < max(T_all, 1):
+        raise ValueError(
+            f"initial_hint_index {initial_hint_index} is outside 0..{T_all - 1}")
+    if hint_k > 0 and on_baton_frames is not None:
+        raise ValueError("a reference frame other than the first needs the "
+                         "memmap baton path (on_baton_frames=None)")
     H, W = meta["shape_hw"]
     d_16 = model.stage1.d_16
     h16, w16 = H // 16, W // 16
@@ -562,6 +596,18 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
                                shape=(T_all, d_16, h16, w16))
     live_acc = {}
     live_w = {}
+    if hint_k > 0:
+        order, first_hint_window = reference_window_order(
+            starts, chunk, T_all, hint_k)
+        # Windows still to touch each frame; a frame is final at zero.
+        pending = [0] * T_all
+        for t0_ in starts:
+            for t_ in range(t0_, min(t0_ + chunk, T_all)):
+                pending[t_] += 1
+    else:
+        order, first_hint_window = list(range(len(starts))), 0
+        pending = None
+    back_cache = {}
     print(f"    Hann stage1: chunk={chunk}, stride={stride}, "
           f"windows={len(starts)}, baton_grid={w16}x{h16}")
 
@@ -578,8 +624,15 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
             cradio_map = np.memmap(foundation_paths["cradio"], dtype=np.float32,
                                    mode="r", shape=tuple(foundation_paths["cradio_shape"]))
 
-    reader = reader_cls(str(source), meta)
-    hint_reader = make_hint_reader(full_hint_video_path, meta)
+    if hint_k > 0:
+        # Windows run out of order: rewind or skip the sequential readers.
+        reader = RandomWindowReader(lambda: reader_cls(str(source), meta))
+        hint_reader = (RandomWindowReader(
+            lambda: make_hint_reader(full_hint_video_path, meta))
+            if none_path(full_hint_video_path) is not None else None)
+    else:
+        reader = reader_cls(str(source), meta)
+        hint_reader = make_hint_reader(full_hint_video_path, meta)
     carry_cache = {}
     stage2_frame_cache = {}
 
@@ -595,8 +648,14 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
         if ready:
             on_baton_frames(ready)
 
+    def finalize_frame(t_abs: int):
+        frame = (live_acc.pop(t_abs) / max(live_w.pop(t_abs), 1e-6)).astype(np.float16)
+        baton_fp16[t_abs] = frame
+
     try:
-        for i, t0 in enumerate(starts):
+        for step, i in enumerate(order):
+            t0 = starts[i]
+            forward = step < len(starts) - first_hint_window
             t1 = min(t0 + chunk, T_all)
             Tc = t1 - t0
             model_chunk, display_chunk, review_chunk = reader.window(t0, t1)
@@ -612,10 +671,17 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
                     hint_cpu[0, j] = carry_cache[t_abs]
                     hint_quality_cpu[0, j] = float(carry_hint_quality)
                     hint_present[0, j] = True
-            if initial_hint is not None and t0 == 0:
-                hint_cpu[0, 0] = initial_hint.to(dtype=hint_cpu.dtype)
-                hint_quality_cpu[0, 0] = float(initial_hint_quality)
-                hint_present[0, 0] = True
+            if back_cache:
+                for j, t_abs in enumerate(range(t0, t1)):
+                    if t_abs in back_cache:
+                        hint_cpu[0, j] = back_cache[t_abs]
+                        hint_quality_cpu[0, j] = float(carry_hint_quality)
+                        hint_present[0, j] = True
+            if initial_hint is not None and t0 <= hint_k < t1:
+                j = hint_k - t0
+                hint_cpu[0, j] = initial_hint.to(dtype=hint_cpu.dtype)
+                hint_quality_cpu[0, j] = float(initial_hint_quality)
+                hint_present[0, j] = True
             if not bool(hint_present.any().item()):
                 hint_quality_cpu.fill_(-1.0)
 
@@ -659,11 +725,18 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
                     aux_alpha, size=(H, W), mode="bilinear",
                     align_corners=False).clamp(0.0, 1.0)
                 aux_cpu = aux_full.to("cpu", dtype=torch.bfloat16)
-                for j, t_abs in enumerate(range(t0, t1)):
-                    carry_cache[t_abs] = aux_cpu[j].clone()
-                next_start = starts[i + 1] if i + 1 < len(starts) else T_all
-                for old_t in [k for k in carry_cache if k < next_start]:
-                    del carry_cache[old_t]
+                if forward:
+                    for j, t_abs in enumerate(range(t0, t1)):
+                        carry_cache[t_abs] = aux_cpu[j].clone()
+                    next_start = starts[i + 1] if i + 1 < len(starts) else T_all
+                    for old_t in [k for k in carry_cache if k < next_start]:
+                        del carry_cache[old_t]
+                if hint_k > 0 and i <= first_hint_window and i > 0:
+                    # Hints for the previous (earlier) window: the frames it
+                    # shares with this one.
+                    back_cache.clear()
+                    for t_abs in range(t0, min(starts[i - 1] + chunk, T_all)):
+                        back_cache[t_abs] = aux_cpu[t_abs - t0].clone()
                 del aux_alpha, aux_full, aux_cpu
             w = taper_weights(Tc, overlap, is_first=(i == 0),
                               is_last=(i == len(starts) - 1),
@@ -678,16 +751,25 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
                     live_acc[t_abs] += weighted[j]
                     live_w[t_abs] += float(w_np[j])
             next_start = starts[i + 1] if i + 1 < len(starts) else T_all
+            if hint_k > 0:
+                for t_abs in range(t0, t1):
+                    pending[t_abs] -= 1
+                    if pending[t_abs] == 0:
+                        finalize_frame(t_abs)
             del s1, baton_gpu, weighted, ff, cradio_feat, moge_feat, rvm_feat
             del rgb_c, hint_c, hint_quality_c, hint_cpu, hint_quality_cpu
             del model_chunk, display_chunk, review_chunk
-            flush_before(next_start)
+            if hint_k == 0:
+                flush_before(next_start)
             if device.type == "mps":
                 # Release unused Metal buffers between overlapping windows.
                 empty_cache(device)
             print(f"      window {i + 1}/{len(starts)} [{t0}:{t1}]", flush=True)
         synchronize(device)
-        flush_before(T_all + 1)
+        if hint_k == 0:
+            flush_before(T_all + 1)
+        elif live_acc:
+            raise RuntimeError("stage 1 left unfinished frames in the accumulator")
     finally:
         _close_readers(reader, hint_reader)
 
@@ -1104,6 +1186,16 @@ def _run_inference_once(model, input_path: str, output_dir: str, cfg: InferenceC
         meta["linear_contrast_pivot"] = float(cfg.linear_contrast_pivot)
     T_all = int(meta["num_frames"])
     H, W = meta["shape_hw"]
+    hint_index = 0
+    if int(cfg.hint_frame) >= 0:
+        if none_path(initial_hint_path) is None:
+            raise ValueError("hint_frame needs a first-frame hint matte")
+        first_abs = int(meta.get("start_frame", 0))
+        hint_index = int(cfg.hint_frame) - first_abs
+        if not 0 <= hint_index < T_all:
+            raise ValueError(
+                f"hint_frame {cfg.hint_frame} is outside the processed range "
+                f"{first_abs}-{first_abs + T_all - 1}")
     if cfg.auto_vram:
         apply_auto_vram(cfg, (H, W), T_all, device)
     cfg.validate()
@@ -1188,6 +1280,8 @@ def _run_inference_once(model, input_path: str, output_dir: str, cfg: InferenceC
         render_settings.update(
             writer=asdict(writer_cfg), output_width=W_out, output_height=H_out,
             hint_first_frame=str(initial_hint_path) if initial_hint_path else None,
+            hint_frame=(int(meta.get("start_frame", 0)) + hint_index
+                        if none_path(initial_hint_path) is not None else None),
             hint_video=str(hint_video_path) if hint_video_path else None,
         )
         output_profiles = {}
@@ -1417,10 +1511,11 @@ def _run_inference_once(model, input_path: str, output_dir: str, cfg: InferenceC
             rvm_path=rvm_feat_path, foundation_paths=foundation_paths,
             carry_hint_from_aux=cfg.carry_hint,
             carry_hint_quality=cfg.carry_hint_quality,
-            on_baton_frames=None if cfg.low_vram else write_prediction_batches)
+            on_baton_frames=(None if cfg.low_vram or hint_index > 0
+                             else write_prediction_batches),
+            initial_hint_index=hint_index)
 
-        if cfg.low_vram:
-            _phase2_setup(model)
+        def render_stage2_from_baton():
             print(f"    Stage2 rendering: frames={T_all}", flush=True)
             baton = np.memmap(
                 baton_path, dtype=np.float16, mode="r",
@@ -1442,6 +1537,11 @@ def _run_inference_once(model, input_path: str, output_dir: str, cfg: InferenceC
                     _close_readers(reader)
                 finally:
                     del baton
+
+        if cfg.low_vram:
+            _phase2_setup(model)
+        if cfg.low_vram or hint_index > 0:
+            render_stage2_from_baton()
         print("    Keying complete; closing outputs", flush=True)
     finally:
         primary_error = sys.exc_info()[1]

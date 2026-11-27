@@ -422,3 +422,79 @@ def test_panel_custom_model_scale_survives_round_trip(window):
     assert not window.settings.cutout_alpha.isEnabled()
     window.settings.load(JobSettings(outputs=["cutout"]))
     assert window.settings.cutout_alpha.isEnabled()
+
+
+# --- reference-frame hint ---------------------------------------------------------
+
+def hinted(tmp_path, **kw):
+    return make_clip(tmp_path, hint_kind="first_frame", hint_path=tmp_path / "m.png", **kw)
+
+
+def test_hint_frame_arg_and_range_validation(tmp_path):
+    assert "--hint_frame" not in args_for(hinted(tmp_path))
+    args = args_for(hinted(tmp_path, hint_frame=7))
+    assert args[args.index("--hint_frame") + 1] == "7"
+    # Inside In/Out.
+    args = args_for(hinted(tmp_path, in_frame=5, out_frame=9, hint_frame=9))
+    assert "--hint_frame" in args
+    for bad in (4, 10):
+        with pytest.raises(ValueError, match="outside the rendered range"):
+            args_for(hinted(tmp_path, in_frame=5, out_frame=9, hint_frame=bad))
+    # Quick-test range.
+    quick = JobSettings(num_frames=20)
+    assert "--hint_frame" in args_for(hinted(tmp_path, hint_frame=19), quick)
+    with pytest.raises(ValueError, match="outside the rendered range"):
+        args_for(hinted(tmp_path, hint_frame=20), quick)
+    for mode in ("middle", "random_middle"):
+        with pytest.raises(ValueError, match="Set In/Out"):
+            args_for(hinted(tmp_path, hint_frame=3), JobSettings(num_frames=20, start_mode=mode))
+    # With In/Out the quick-test start mode is irrelevant.
+    assert "--hint_frame" in args_for(hinted(tmp_path, in_frame=2, hint_frame=3),
+                                      JobSettings(num_frames=20, start_mode="middle"))
+    # Only meaningful for a reference-frame matte.
+    assert "--hint_frame" not in args_for(make_clip(tmp_path, hint_frame=3))
+    with pytest.raises(ValueError):
+        args_for(hinted(tmp_path, hint_frame=-1))
+
+
+def test_hint_frame_session_round_trip_and_validation(tmp_path):
+    a = hinted(tmp_path, hint_frame=11)
+    b = make_clip(tmp_path, "b.mov")
+    session = QueueSession(tmp_path / "queue.json")
+    with session:
+        session.save(SessionState([a, b], JobSettings(), [], None))
+        loaded = session.load()
+    payload = json.loads((tmp_path / "queue.json").read_text())
+    rows = payload["clips"]
+    assert [c.hint_frame for c in loaded.clips] == [11, None]
+    assert rows[0]["hint_frame"] == 11 and "hint_frame" not in rows[1]
+    for value in (-1, "3", True):
+        rows[0]["hint_frame"] = value
+        (tmp_path / "bad.json").write_text(json.dumps(payload))
+        with pytest.raises((SessionLoadError, ValueError)):
+            with QueueSession(tmp_path / "bad.json") as bad:
+                bad.load()
+
+
+def test_inspector_hint_frame_row_and_undo(window, tmp_path, monkeypatch):
+    from gui.main_window import EditCommand
+    monkeypatch.setattr(EditCommand, "MERGE_WINDOW", -1)
+    (a,) = add_clips(window, tmp_path, "a.mov")
+    window.queue.select(a)
+    box = window.clip_box
+    assert box.kind.itemText(box.kind.findData("first_frame")) == "Reference-frame matte"
+    assert box.hint_spin.specialValueText() == "First" and box.hint_spin.value() == 0
+    assert not box.hint_spin.isEnabled() and not box.set_hint_button.isEnabled()
+    pick(box.kind, "first_frame")
+    assert not box.hint_spin.isEnabled()  # no matte path yet
+    box.path.setText(str(tmp_path / "hint.png"))
+    assert box.hint_spin.isEnabled() and box.set_hint_button.isEnabled()
+    window.viewer._count, window.viewer._index = 100, 41
+    box.set_hint_button.click()
+    assert a.hint_frame == 41 and box.hint_spin.value() == 42
+    box.hint_spin.setValue(0)
+    assert a.hint_frame is None
+    window.undo_stack.undo()
+    assert a.hint_frame == 41 and box.hint_spin.value() == 42
+    pick(box.kind, "video")
+    assert not box.hint_spin.isEnabled()
