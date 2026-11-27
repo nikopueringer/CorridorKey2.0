@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 
 from .clips import RUNNING, Clip
 from .command import (
-    ALL_OUTPUTS, DEFAULT_TEMP_DIR, GLOBAL_FIELDS, MODEL_SCALE_PRESETS, JobSettings,
+    ALL_OUTPUTS, DEFAULT_TEMP_DIR, GLOBAL_FIELDS, MAX_KEEP_TAKES, MODEL_SCALE_PRESETS, JobSettings,
     resolve_settings,
 )
 from .widgets import PathEdit, Section, SliderSpin, combo, select
@@ -307,8 +307,16 @@ class SettingsPanel(QScrollArea):
         self.out_parent = PathEdit("Output folder", placeholder="Folder for every out_<name>")
         form.addRow(self.out_mode)
         form.addRow(self.out_parent)
+        self.keep_takes = QSpinBox()
+        self.keep_takes.setRange(0, MAX_KEEP_TAKES)
+        self.keep_takes.setSpecialValueText("Off")
+        self.keep_takes.setToolTip("Keep this many previous renders of each clip as takes you can "
+                                   "view and restore from the viewer. Takes use extra disk space. "
+                                   "Applies to every clip.")
+        form.addRow("Keep previous takes", self.keep_takes)
         self.out_mode.currentIndexChanged.connect(self._on_change)
         self.out_parent.changed.connect(self._on_change)
+        self.keep_takes.valueChanged.connect(self._on_change)
         return box
 
     def settings(self) -> JobSettings:
@@ -341,6 +349,7 @@ class SettingsPanel(QScrollArea):
             num_frames=self.num_frames.value(),
             start_mode=self.start_mode.currentData(),
             output_parent=self.out_parent.text() if custom_folder else "",
+            keep_takes=self.keep_takes.value(),
         )
 
     # --- targets and defaults -------------------------------------------------
@@ -434,6 +443,7 @@ class SettingsPanel(QScrollArea):
         select(self.start_mode, s.start_mode)
         select(self.out_mode, "custom" if s.output_parent else "beside")
         self.out_parent.setText(s.output_parent)
+        self.keep_takes.setValue(max(0, min(int(s.keep_takes), MAX_KEEP_TAKES)))
         self._loading = False
         self._sync_enabled()
         self._shown = self.settings()

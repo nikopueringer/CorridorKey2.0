@@ -261,7 +261,7 @@ def _state_from_payload(payload: Any) -> SessionState:
             # session defaults. App-level fields always come from the global block.
             base = clip.settings if clip.settings is not None else settings
             clip.settings = replace(base, outputs=list(base.outputs),
-                                    temp_dir=settings.temp_dir, output_parent=settings.output_parent)
+                                    **{name: getattr(settings, name) for name in GLOBAL_FIELDS})
         identities = [os.path.normcase(str(clip.source.resolve())) for clip in clips]
         if len(set(identities)) != len(identities):
             raise ValueError("duplicate queue sources")
@@ -356,6 +356,8 @@ def _validate_queue_settings(settings: JobSettings) -> None:
             raise ValueError(f"{name} must be between 0 and 1")
     if settings.hann_stride > settings.hann_chunk:
         raise ValueError("hann_stride cannot exceed hann_chunk")
+    if not isinstance(settings.keep_takes, int) or not 0 <= settings.keep_takes <= 50:
+        raise ValueError("keep_takes must be between 0 and 50")
     if settings.num_frames > 1_000_000:
         raise ValueError("num_frames cannot exceed 1000000")
 

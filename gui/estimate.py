@@ -121,7 +121,8 @@ def free_bytes(path: Path) -> int | None:
         return None
 
 
-def summary_text(estimate: dict | None, destination: Path | None, auto_vram: bool) -> str:
+def summary_text(estimate: dict | None, destination: Path | None, auto_vram: bool,
+                 keep_takes: int = 0) -> str:
     if estimate is None:
         return "Estimate unavailable until the clip can be probed."
     window = "Auto window" if auto_vram else f"window {estimate['window']}"
@@ -132,6 +133,8 @@ def summary_text(estimate: dict | None, destination: Path | None, auto_vram: boo
         text += f" · {format_bytes(free)} free"
         if estimate["disk_bytes"] > free:
             text += " — not enough disk space"
+    if keep_takes > 0:
+        text += f" (previous takes kept: {keep_takes})"
     return text
 
 

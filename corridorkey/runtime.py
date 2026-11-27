@@ -1126,7 +1126,8 @@ def _run_inference_once(model, input_path: str, output_dir: str, cfg: InferenceC
     checker_t = torch.from_numpy(checker)
     writers = {}
     source_reader = None
-    transaction = OutputTransaction(Path(output_dir), input_path, clip_name)
+    transaction = OutputTransaction(Path(output_dir), input_path, clip_name,
+                                    keep_takes=int(getattr(writer_cfg, "keep_takes", 0) or 0))
     render_dir = transaction.stage
     scratch = tempfile.TemporaryDirectory(prefix="inference-", dir=cfg.temp_dir)
     scratch_dir = Path(scratch.name)

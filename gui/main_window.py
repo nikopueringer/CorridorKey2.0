@@ -41,7 +41,7 @@ from .clips import (
     find_outputs,
     output_dir_for,
 )
-from .command import JobSettings, resolve_settings
+from .command import GLOBAL_FIELDS, JobSettings, resolve_settings
 from .frames import FrameLoader
 from .gpu import GpuMonitor
 from .runner import QueueRunner
@@ -337,6 +337,7 @@ class MainWindow(QMainWindow):
         self.queue.itemSelectionChanged.connect(self._show_selection)
         self.queue.open_folder.connect(self.open_output_folder)
         self.viewer.open_folder.connect(self.open_output_folder)
+        self.viewer.restore_take_requested.connect(self._restore_take)
         self.clip_box.edited.connect(self.queue.refresh)
         self.clip_box.edited.connect(lambda _clip: self._show_selection())
         self.settings.changed.connect(self._show_selection)
@@ -537,6 +538,20 @@ class MainWindow(QMainWindow):
         self.viewer.set_clip(clip, self._outputs(clip), self._output_dir(clip) if clip else None)
         self._update_estimate()
 
+    def _restore_take(self, clip: Clip, root: Path, take_id: str) -> None:
+        from corridorkey.outputs import restore_take
+        if clip.status == RUNNING:
+            self.status.setText("Stop the clip before switching its take.")
+            return
+        try:
+            restore_take(root, clip.source, clip.name, take_id, self.settings.defaults().keep_takes)
+        except Exception as exc:
+            self.status.setText(f"Could not restore take: {exc}")
+            return
+        self.viewer.show_current_take()
+        self._show_selection()
+        self.status.setText("Take restored as the current output.")
+
     def _clip_settings(self, clip: Clip) -> JobSettings:
         return resolve_settings(clip.settings, self.settings.defaults())
 
@@ -550,7 +565,7 @@ class MainWindow(QMainWindow):
         settings = self._clip_settings(clip)
         destination = output_dir_for(clip, settings.output_parent)
         self.clip_box.set_estimate(summary_text(clip_estimate(clip, settings), destination,
-                                                settings.auto_vram))
+                                                settings.auto_vram, settings.keep_takes))
 
     def _live_params(self) -> dict:
         clips = self.queue.selected_clips()
@@ -641,7 +656,7 @@ class MainWindow(QMainWindow):
                 for clip in targets:
                     clip.settings = resolve_settings(None, current)
             else:
-                fresh = JobSettings(temp_dir=current.temp_dir, output_parent=current.output_parent)
+                fresh = JobSettings(**{name: getattr(current, name) for name in GLOBAL_FIELDS})
                 self.settings.set_defaults(fresh)
 
         self._record_edit(targets, "reset", "Reset settings", mutate)
