@@ -50,8 +50,9 @@ def test_low_memory_phases_keep_execution_device(monkeypatch):
     assert model.foundations.device.type == model.stage1.device.type == 'cpu'
     assert model.stage2.device.type == 'mps'
     _phase1_setup(model)
-    assert model.foundations.device.type == model.stage1.device.type == 'mps'
-    assert model.stage2.device.type == 'cpu'
+    # Normal mode keeps all three resident (stage 2 is not parked on CPU).
+    assert (model.foundations.device.type == model.stage1.device.type
+            == model.stage2.device.type == 'mps')
 
 
 def test_cuda_budget_preserves_upstream_semantics(monkeypatch):

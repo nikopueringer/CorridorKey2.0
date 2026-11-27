@@ -16,7 +16,7 @@ from typing import Callable
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Signal
 
 from .clips import DONE, FAILED, RUNNING, STOPPED, Clip, output_dir_for
-from .command import ROOT, JobSettings, command_line, infer_args, python_exe
+from .command import ROOT, JobSettings, command_line, infer_args, python_exe, resolve_settings
 
 # Milestones infer.py prints, in order (see corridorkey/runtime.py).
 _LOADING = re.compile(r"^Loading CorridorKey v2 runtime weights")
@@ -82,7 +82,9 @@ class QueueRunner(QObject):
         return self._proc is not None
 
     def start(self, next_clip: Callable[[], Clip | None], settings: JobSettings) -> None:
-        """Run clips until next_clip() returns None. Settings stay fixed for the run."""
+        """Run clips until next_clip() returns None. ``settings`` holds the app-level
+        fields (scratch and output folders) and the fallback for clips without their
+        own; each clip's own settings are resolved when that clip starts."""
         if self._proc is not None:
             return
         self._next_clip = next_clip
@@ -128,12 +130,13 @@ class QueueRunner(QObject):
         self._stage2_sample = None
         self._phase = "Starting Python"
         self._timing_timer.start()
-        clip.output_dir = output_dir_for(clip, self._settings.output_parent)
+        job = resolve_settings(clip.settings, self._settings)
+        clip.output_dir = output_dir_for(clip, job.output_parent)
         # Each job owns its scratch files; stopping it must not delete files
         # belonging to another UI or CLI run with the same clip name.
         try:
-            Path(self._settings.temp_dir).mkdir(parents=True, exist_ok=True)
-            self._scratch = tempfile.TemporaryDirectory(prefix="gui-", dir=self._settings.temp_dir)
+            Path(job.temp_dir).mkdir(parents=True, exist_ok=True)
+            self._scratch = tempfile.TemporaryDirectory(prefix="gui-", dir=job.temp_dir)
         except OSError as exc:
             self._finish_clip_timing(clip, FAILED)
             self._set(clip, FAILED, 0.0, f"Cannot create temporary directory: {exc}")
@@ -141,11 +144,19 @@ class QueueRunner(QObject):
             self._finish_run()
             self.finished.emit()
             return
-        settings = replace(self._settings, temp_dir=self._scratch.name)
-        args = infer_args(clip, settings, clip.output_dir)
+        settings = replace(job, temp_dir=self._scratch.name)
+        try:
+            args = infer_args(clip, settings, clip.output_dir)
+        except ValueError as exc:
+            self._remove_scratch(clip)
+            self._finish_clip_timing(clip, FAILED)
+            self._set(clip, FAILED, 0.0, f"Invalid clip settings: {exc}")
+            self._timing_timer.stop()
+            self._start_next()
+            return
         self._buffer, self._last_line = "", ""
         self._out_of_memory = False
-        self._low_vram = self._settings.low_vram and not self._settings.auto_vram
+        self._low_vram = job.low_vram and not job.auto_vram
         self._keying_since = self._clock()
         self._set(clip, RUNNING, 0.0, "Starting Python")
         if self.session_path is not None:
@@ -202,6 +213,9 @@ class QueueRunner(QObject):
         if "out of memory" in line.lower() and any(
                 marker in line.lower() for marker in ("cuda", "mps", "torch.outofmemoryerror")):
             self._out_of_memory = True
+            if "[auto vram]" in line.lower() and "retrying" in line.lower() and self._clip is not None:
+                self._phase = "Out of GPU memory · retrying with a smaller window"
+                self._update(self._clip, self._clip.progress, self._phase)
         if line.strip():
             self._last_line = line.strip()
         clip = self._clip
@@ -299,7 +313,8 @@ class QueueRunner(QObject):
                       ("GPU memory exhausted. Select GPU memory → Auto, or reduce the window."
                        if self._out_of_memory else self._last_line or f"infer.py exited with code {exit_code}"))
         self._timing_timer.stop()
-        if self._out_of_memory:
+        # Auto memory retries log "out of memory" too; only a failed clip pauses.
+        if self._out_of_memory and clip.status == FAILED:
             self.log.emit("Queue paused after GPU out-of-memory. Adjust GPU memory settings, "
                           "then use Run again on the failed clip and Run queue.")
             self._finish_run()
@@ -316,9 +331,14 @@ class QueueRunner(QObject):
         if proc is not None:
             proc.deleteLater()
         self._finish_clip_timing(self._clip, FAILED)
-        self._set(self._clip, FAILED, 0.0, f"Could not start {python_exe()}: {message}")
+        text = f"Could not start {python_exe()}: {message}"
+        self._set(self._clip, FAILED, 0.0, text)
         self._timing_timer.stop()
-        self._start_next()
+        # Every remaining clip would fail the same way, so end the run here.
+        self.log.emit(f"{text}\nQueue stopped: the Python interpreter could not be started. "
+                      "Check the installation, then use Run again on the failed clip.")
+        self._finish_run()
+        self.finished.emit()
 
     def _remove_scratch(self, clip: Clip) -> None:
         if self._scratch is not None:

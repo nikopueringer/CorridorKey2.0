@@ -30,7 +30,27 @@ OfxPropertySuiteV1* props = nullptr;
 OfxImageEffectSuiteV1* effects = nullptr;
 OfxParameterSuiteV1* params = nullptr;
 OfxMessageSuiteV2* messages = nullptr;
-constexpr size_t maxPixels = 4096 * 4096;
+constexpr size_t maxSide = 8192;
+constexpr size_t maxPixels = maxSide * maxSide;
+// 8192*8192*16 bytes = 1 GiB: fits the protocol's u32 payload length.
+static_assert(uint64_t(maxPixels) * 16 < (uint64_t(1) << 32), "payload length must fit in u32");
+constexpr float kScales[3] = {1.0f, 2.0f / 3.0f, 0.5f};
+// Protocol v2 request flags.
+constexpr uint32_t kFlagLinear = 1, kFlagLowMemory = 2;
+// Non-finite grades must not fail the frame: NaN -> 0, +/-Inf -> +/-65504.
+float sanitize(float v) {
+    if (std::isnan(v)) return 0.f;
+    if (std::isinf(v)) return v > 0 ? 65504.f : -65504.f;
+    return v;
+}
+struct KeyParams {
+    int colour = 0, resolution = 0, despillColour = 0, despillMethod = 0, lowMemory = 0;
+    float despill = 0.5f;
+    bool operator==(const KeyParams& o) const {
+        return colour == o.colour && resolution == o.resolution && despillColour == o.despillColour &&
+               despillMethod == o.despillMethod && lowMemory == o.lowMemory && despill == o.despill;
+    }
+};
 
 void check(OfxStatus s) { if (s != kOfxStatOK) throw std::runtime_error("Host rejected an OpenFX operation (status " + std::to_string(s) + ")"); }
 void str(OfxPropertySetHandle p, const char* key, const char* value, int i = 0) {
@@ -51,12 +71,13 @@ struct Cancelled {};
 struct Instance {
     OfxImageEffectHandle effect;
     OfxImageClipHandle source{}, output{};
-    OfxParamHandle colour{}, despill{}, mode{}, socket{};
+    OfxParamHandle colour{}, despill{}, mode{}, socket{}, resolution{}, despillColour{}, despillMethod{}, lowMemory{};
     std::mutex mutex;
     std::vector<float> previous, result;
     std::string previousSocket;
-    int width = 0, height = 0, previousColour = -1;
-    float previousDespill = -1;
+    int width = 0, height = 0;
+    bool havePrevious = false;
+    KeyParams previousParams;
 };
 Instance* instance(OfxImageEffectHandle h) {
     OfxPropertySetHandle p; check(effects->getPropertySet(h, &p));
@@ -82,9 +103,9 @@ struct Image {
             data = static_cast<char*>(ptr);
             const int64_t width = int64_t(bounds[2]) - bounds[0];
             const int64_t height = int64_t(bounds[3]) - bounds[1];
-            if (!data || width < 1 || height < 1 || width > 8192 || height > 8192 ||
+            if (!data || width < 1 || height < 1 || width > int(maxSide) || height > int(maxSide) ||
                 uint64_t(width * height) > maxPixels || std::abs(int64_t(rowBytes)) < width * 16)
-                throw std::runtime_error("Invalid host image or frame exceeds 16 megapixels");
+                throw std::runtime_error("Invalid host image or frame exceeds 8192 per side / 67 megapixels");
         } catch (...) { effects->clipReleaseImage(handle); handle = nullptr; throw; }
     }
     ~Image() { if (handle) effects->clipReleaseImage(handle); }
@@ -126,7 +147,8 @@ void transfer(int fd, void* buffer, size_t length, bool sending, OfxImageEffectH
 void put32(char* p, uint32_t v) { std::memcpy(p, &v, 4); }
 uint32_t u32(const char* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
 std::vector<float> infer(Instance& inst, const std::string& path, std::vector<float>& input,
-                         int width, int height, int colour, float despill) {
+                         int width, int height, const KeyParams& kp) {
+    if (input.size() > maxPixels * 4) throw std::runtime_error("Frame exceeds 8192 per side / 67 megapixels");
     sockaddr_un address{}; address.sun_family = AF_UNIX;
     if (path.empty() || path.size() >= sizeof(address.sun_path)) throw std::runtime_error("Invalid engine socket path");
     std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
@@ -191,13 +213,21 @@ std::vector<float> infer(Instance& inst, const std::string& path, std::vector<fl
 #endif
     if (!sameUser)
         throw std::runtime_error("Engine socket belongs to another user");
-    std::array<char, 32> request{};
-    std::memcpy(request.data(), "CK2REQ01", 8);
+    // Protocol v2 header, little-endian: magic[8], width, height, channels(4),
+    // flags, despill f32, payload bytes, model scale f32, despill colour,
+    // despill method (44 bytes).
+    std::array<char, 44> request{};
+    std::memcpy(request.data(), "CK2REQ02", 8);
     put32(request.data()+8, uint32_t(width)); put32(request.data()+12, uint32_t(height));
-    put32(request.data()+16, 4); put32(request.data()+20, uint32_t(colour));
+    put32(request.data()+16, 4);
+    put32(request.data()+20, (kp.colour == 1 ? kFlagLinear : 0) | (kp.lowMemory ? kFlagLowMemory : 0));
+    const float despill = kp.despill, scale = kScales[kp.resolution];
     std::memcpy(request.data()+24, &despill, 4);
     const uint32_t bytes = uint32_t(input.size() * sizeof(float));
     put32(request.data()+28, bytes);
+    std::memcpy(request.data()+32, &scale, 4);
+    put32(request.data()+36, uint32_t(kp.despillColour));
+    put32(request.data()+40, uint32_t(kp.despillMethod));
     transfer(sock.fd, request.data(), request.size(), true, inst.effect);
     transfer(sock.fd, input.data(), bytes, true, inst.effect);
     std::array<char, 16> response{};
@@ -219,19 +249,27 @@ std::vector<float> infer(Instance& inst, const std::string& path, std::vector<fl
 OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle in) {
     auto& inst = *instance(effect);
     std::lock_guard<std::mutex> lock(inst.mutex);
-    double time = 0, despill = 0.5; int colour = 0, mode = 0; char* socketName = nullptr;
+    double time = 0, despill = 0.5; int mode = 0; char* socketName = nullptr;
+    KeyParams kp;
     check(props->propGetDouble(in, kOfxPropTime, 0, &time));
     char* field = nullptr;
     if (props->propGetString(in, kOfxImageEffectPropFieldToRender, 0, &field) == kOfxStatOK && field &&
         std::strcmp(field, kOfxImageFieldNone) && std::strcmp(field, kOfxImageFieldBoth))
         throw std::runtime_error("CorridorKey requires progressive frames; deinterlace upstream");
-    check(params->paramGetValueAtTime(inst.colour, time, &colour));
+    check(params->paramGetValueAtTime(inst.colour, time, &kp.colour));
+    check(params->paramGetValueAtTime(inst.resolution, time, &kp.resolution));
+    check(params->paramGetValueAtTime(inst.despillColour, time, &kp.despillColour));
+    check(params->paramGetValueAtTime(inst.despillMethod, time, &kp.despillMethod));
+    check(params->paramGetValueAtTime(inst.lowMemory, time, &kp.lowMemory));
     check(params->paramGetValueAtTime(inst.mode, time, &mode));
     check(params->paramGetValueAtTime(inst.despill, time, &despill));
     check(params->paramGetValueAtTime(inst.socket, time, &socketName));
     std::string path = socketName ? socketName : "";
-    if (colour < 0 || colour > 1 || mode < 0 || mode > 2 || !std::isfinite(despill) || despill < 0 || despill > 1)
+    if (kp.colour < 0 || kp.colour > 1 || mode < 0 || mode > 2 || !std::isfinite(despill) || despill < 0 || despill > 1 ||
+        kp.resolution < 0 || kp.resolution > 2 || kp.despillColour < 0 || kp.despillColour > 2 ||
+        kp.despillMethod < 0 || kp.despillMethod > 2 || kp.lowMemory < 0 || kp.lowMemory > 1)
         throw std::runtime_error("Invalid keying parameters");
+    kp.despill = float(despill);
     Image source(inst.source, time), output(inst.output, time);
     const int width = source.bounds[2] - source.bounds[0], height = source.bounds[3] - source.bounds[1];
     // Host coordinates are bottom-up. The model's arrays are top-down.
@@ -242,19 +280,22 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle in) {
         const float* src = source.pixel(source.bounds[0], source.bounds[3] - 1 - y);
         float* dst = pixels.data() + size_t(y) * width * 4;
         for (int x = 0; x < width; ++x, src += 4, dst += 4) {
-            for (int c = 0; c < 4; ++c) if (!std::isfinite(src[c])) throw std::runtime_error("Input contains non-finite pixels");
-            dst[3] = std::clamp(src[3], 0.f, 1.f);
-            for (int c = 0; c < 3; ++c) dst[c] = premult ? (dst[3] > 1e-6f ? src[c] / dst[3] : 0.f) : src[c];
+            dst[3] = std::clamp(sanitize(src[3]), 0.f, 1.f);
+            for (int c = 0; c < 3; ++c) {
+                const float v = sanitize(src[c]);
+                dst[c] = premult ? (dst[3] > 1e-6f ? v / dst[3] : 0.f) : v;
+            }
         }
     }
     // Exact source comparison avoids stale results on upstream grade changes.
     // One frame only: bounded memory, independent of timeline duration.
-    if (pixels != inst.previous || width != inst.width || height != inst.height ||
-        colour != inst.previousColour || float(despill) != inst.previousDespill || path != inst.previousSocket) {
-        auto result = infer(inst, path, pixels, width, height, colour, float(despill));
+    // Every keying parameter is part of the key; only the View mode is applied locally.
+    if (!inst.havePrevious || pixels != inst.previous || width != inst.width || height != inst.height ||
+        !(kp == inst.previousParams) || path != inst.previousSocket) {
+        auto result = infer(inst, path, pixels, width, height, kp);
         inst.result = std::move(result); inst.previous = std::move(pixels);
-        inst.width = width; inst.height = height; inst.previousColour = colour;
-        inst.previousDespill = float(despill); inst.previousSocket = path;
+        inst.width = width; inst.height = height; inst.previousParams = kp;
+        inst.previousSocket = path; inst.havePrevious = true;
     }
     std::array<int, 4> window{};
     check(props->propGetIntN(in, kOfxImageEffectPropRenderWindow, 4, window.data()));
@@ -317,6 +358,26 @@ OfxStatus describeContext(OfxImageEffectHandle effect) {
     check(props->propSetDouble(p, kOfxParamPropMax, 0, 1.0));
     check(props->propSetDouble(p, kOfxParamPropDisplayMin, 0, 0.0));
     check(props->propSetDouble(p, kOfxParamPropDisplayMax, 0, 1.0));
+    p = define(kOfxParamTypeChoice, "resolution", "Internal resolution");
+    str(p, kOfxParamPropChoiceOption, "Full");
+    str(p, kOfxParamPropChoiceOption, "Two thirds", 1);
+    str(p, kOfxParamPropChoiceOption, "Half", 2);
+    str(p, kOfxParamPropHint, "Lower internal resolution is faster and uses less GPU memory; the result is resampled to the frame size.");
+    integer(p, kOfxParamPropDefault, 0);
+    p = define(kOfxParamTypeChoice, "despillColour", "Despill colour");
+    str(p, kOfxParamPropChoiceOption, "Auto");
+    str(p, kOfxParamPropChoiceOption, "Green", 1);
+    str(p, kOfxParamPropChoiceOption, "Blue", 2);
+    str(p, kOfxParamPropHint, "Auto picks green or blue from the input frame.");
+    integer(p, kOfxParamPropDefault, 0);
+    p = define(kOfxParamTypeChoice, "despillMethod", "Despill method");
+    str(p, kOfxParamPropChoiceOption, "Average");
+    str(p, kOfxParamPropChoiceOption, "Max (gentle)", 1);
+    str(p, kOfxParamPropChoiceOption, "Min (strong)", 2);
+    integer(p, kOfxParamPropDefault, 0);
+    p = define(kOfxParamTypeBoolean, "lowMemory", "Low GPU memory");
+    str(p, kOfxParamPropHint, "Offload model stages to the CPU between phases. Slower; only needed when the GPU runs out of memory.");
+    integer(p, kOfxParamPropDefault, 0);
     p = define(kOfxParamTypeString, "socket", "Engine socket");
     str(p, kOfxParamPropDefault, defaultSocket().c_str());
     integer(p, kOfxParamPropAnimates, 0);
@@ -324,7 +385,7 @@ OfxStatus describeContext(OfxImageEffectHandle effect) {
     integer(p, kOfxParamPropEvaluateOnChange, 1);
     p = define(kOfxParamTypePage, "controls", "CorridorKey");
     int index = 0;
-    for (const char* name : {"output", "colour", "despill", "socket", "refresh"}) str(p, kOfxParamPropPageChild, name, index++);
+    for (const char* name : {"output", "colour", "despill", "despillColour", "despillMethod", "resolution", "lowMemory", "socket", "refresh"}) str(p, kOfxParamPropPageChild, name, index++);
     return kOfxStatOK;
 }
 OfxStatus create(OfxImageEffectHandle effect) {
@@ -336,6 +397,10 @@ OfxStatus create(OfxImageEffectHandle effect) {
     check(params->paramGetHandle(set, "colour", &inst->colour, nullptr));
     check(params->paramGetHandle(set, "despill", &inst->despill, nullptr));
     check(params->paramGetHandle(set, "socket", &inst->socket, nullptr));
+    check(params->paramGetHandle(set, "resolution", &inst->resolution, nullptr));
+    check(params->paramGetHandle(set, "despillColour", &inst->despillColour, nullptr));
+    check(params->paramGetHandle(set, "despillMethod", &inst->despillMethod, nullptr));
+    check(params->paramGetHandle(set, "lowMemory", &inst->lowMemory, nullptr));
     OfxPropertySetHandle p; check(effects->getPropertySet(effect, &p));
     check(props->propSetPointer(p, kOfxPropInstanceData, 0, inst.get())); inst.release();
     return kOfxStatOK;
@@ -367,11 +432,12 @@ OfxStatus entry(const char* action, const void* handle, OfxPropertySetHandle in,
         if (!std::strcmp(action, kOfxActionInstanceChanged)) {
             if (getstr(in, kOfxPropName) == "refresh") {
                 auto* inst = instance(effect); std::lock_guard<std::mutex> lock(inst->mutex);
-                inst->previous.clear(); inst->result.clear();
+                inst->previous.clear(); inst->result.clear(); inst->havePrevious = false;
             }
             return kOfxStatReplyDefault;
         }
         return kOfxStatReplyDefault;
+    // The host discards renders it aborted, so reporting success here is safe.
     } catch (const Cancelled&) { return kOfxStatOK; }
       catch (const std::bad_alloc&) { return kOfxStatErrMemory; }
       catch (const std::exception& error) {

@@ -7,6 +7,8 @@ display/writer contract, use map_scene_to_display_linear then encode once.
 from __future__ import annotations
 
 import ctypes
+import platform
+import sys
 from functools import lru_cache
 from pathlib import Path
 
@@ -20,14 +22,35 @@ PRESET_OPTIONS = [("OpenDRT · " + key.removeprefix("opendrt_").title(), key)
                   for key in PRESETS] + [("Legacy clip", "legacy")]
 
 
+def library_name() -> str:
+    """Platform-tagged name, so Linux and macOS builds can share one checkout."""
+    machine = platform.machine().lower() or "unknown"
+    return f"opendrt-{sys.platform}-{machine}.so"
+
+
+def _candidates() -> list[Path]:
+    build = Path(__file__).parent / "native/build"
+    # The untagged name is the pre-tagging build location; keep loading it.
+    return [build / library_name(), build / "opendrt.so"]
+
+
 @lru_cache(maxsize=1)
 def _library():
-    path = Path(__file__).parent / "native/build/opendrt.so"
-    try:
-        lib = ctypes.CDLL(str(path))
-    except OSError as exc:
-        raise RuntimeError("OpenDRT preview is not built. Run scripts/build_opendrt.py "
-                           "with the app's Python, or select Legacy clip in Display mapping.") from exc
+    errors = []
+    lib = None
+    for path in _candidates():
+        if not path.exists():
+            continue
+        try:
+            lib = ctypes.CDLL(str(path))
+            break
+        except OSError as exc:  # e.g. a Linux build on a shared macOS checkout
+            errors.append(f"{path.name}: {exc}")
+    if lib is None:
+        detail = f" ({'; '.join(errors)})" if errors else ""
+        raise RuntimeError("OpenDRT preview is not built for this platform. Run "
+                           "scripts/build_opendrt.py with the app's Python, or select "
+                           f"Legacy clip in Display mapping.{detail}")
     lib.ck_opendrt_abi.restype = ctypes.c_int
     lib.ck_opendrt_source_sha256.restype = ctypes.c_char_p
     if lib.ck_opendrt_abi() != 2 or lib.ck_opendrt_source_sha256().decode() != SOURCE_SHA256:

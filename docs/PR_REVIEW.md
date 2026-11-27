@@ -58,3 +58,31 @@ option, an RVM-download certificate fallback, and `.venv` launcher preference.
 - The main safe candidates adopted are focused correctness, memory, GUI and platform changes: #4, #6, #8, #9, #15 and #20.
 - For the Mac package, MPSGraph attention remains an optional build artifact. The packaged app omits it and thus uses the PyTorch fallback by default. If the native library is present, current runtime code loads it by default; set `CORRIDORKEY_MPS_NATIVE_ATTENTION=0` to force PyTorch SDPA.
 - Author-reported hardware and quality results are not this review's independent verification. GPU, Mac, CUDA regression, visual-quality and packaging acceptance should be tracked separately.
+
+## Follow-up review: 2026-11-27
+
+Only [#21](https://github.com/nikopueringer/CorridorKey2.0/pull/21) changed since
+the previous review (two commits: the #23 certificate fallback and a launcher
+cleanup, both already covered here). #11, #18 and #21 were re-read for OFX
+single-frame speed, Apple Silicon throughput and out-of-memory handling.
+
+- **Adapted from #11 / #21:** automatic out-of-memory retry for `auto_vram`
+  jobs. The retry loop owns the same config object that automatic sizing
+  mutates, lowers a VRAM ceiling below the failed estimate and recognises both
+  CUDA and MPS allocation failures. Each attempt aborts its writers and output
+  transaction, so a retry never publishes a partial generation. #11's extra
+  headroom and double free-memory read were not adopted. `infer.py` sets
+  `PYTORCH_ALLOC_CONF=expandable_segments:True` before importing torch.
+- **Adapted from #18:** the shifted-window region-index cache (bounded LRU,
+  bit-identical attention), removal of the unused MoGe neck/heads after
+  loading, and parallel EXR frame writes (`--exr_workers`, identical files,
+  in-flight writes finish before a transaction is aborted or published).
+- **Not adopted:** `--fast_load` (cannot be verified without bit-comparing a
+  loaded model), lean activations (CUDA-only parity evidence), the CUDA-only
+  pinned/async/arena paths, the optimized VRAM table (changes windows and
+  therefore output), read-ahead/read-once options and `--fast` x264 settings.
+- **Own work prompted by the review:** none of the PRs addressed the OFX
+  per-frame cost. The worker now keeps weights resident (stage 2 is no longer
+  moved to the CPU per frame) and caches raw predictions so despill changes do
+  not re-run the model. Measured on an M-series Mac, 768×432: 0.9 s per new
+  frame versus 2.0 s in low-memory mode, 0.03 s for a despill change.

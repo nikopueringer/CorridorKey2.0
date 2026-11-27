@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 
 from run_interactive import DEFAULT_TEMP_DIR
@@ -17,6 +17,14 @@ from .clips import HINT_FIRST_FRAME, HINT_VIDEO, Clip, frame_files
 ROOT = Path(__file__).resolve().parents[1]
 INFER = ROOT / "infer.py"
 ALL_OUTPUTS = ("alpha", "fg", "cutout", "checker")
+# Hardcoded: corridorkey.despill imports torch and the GUI process must not.
+DESPILL_COLORS = ("auto", "green", "blue")
+DESPILL_METHODS = ("average", "max", "min")
+MODEL_SCALE_PRESETS = ((1.0, "Full"), (0.6667, "Two thirds (upscaled)"), (0.5, "Half (upscaled)"))
+MODEL_SCALE_RANGE = (0.25, 1.0)
+# App-level fields: shared by every clip, never stored per clip.
+GLOBAL_FIELDS = ("temp_dir", "output_parent")
+MAX_FRAME = 2**31 - 1
 
 
 @dataclass
@@ -31,6 +39,10 @@ class JobSettings:
     display_mapping: str = "opendrt_base"
     mapping_output: str = "sdr"  # off | sdr (preview and optional video outputs)
     despill_strength: float = 0.5
+    despill_color: str = "auto"      # auto | green | blue
+    despill_method: str = "average"  # average | max | min
+    cutout_premultiplied: bool = False
+    model_scale: float = 1.0         # internal resolution, 0.25..1.0
     hint_quality: float = 0.75
     carry_hint: bool = True
     carry_hint_quality: float = 0.95
@@ -47,6 +59,9 @@ class JobSettings:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+    def copy(self) -> "JobSettings":
+        return replace(self, outputs=list(self.outputs))
 
     @classmethod
     def from_dict(cls, data: dict) -> "JobSettings":
@@ -96,6 +111,14 @@ def infer_args(clip: Clip, s: JobSettings, output_dir: Path) -> list[str]:
     elif s.cutout_linear:
         args.append("--video_rgb_linear")
     args += ["--despill_strength", f"{s.despill_strength:g}"]
+    if s.despill_color != "auto":
+        args += ["--despill_color", s.despill_color]
+    if s.despill_method != "average":
+        args += ["--despill_method", s.despill_method]
+    if s.cutout_premultiplied:
+        args.append("--cutout_premultiplied")
+    if abs(s.model_scale - 1.0) > 1e-6:
+        args += ["--model_scale", f"{s.model_scale:g}"]
     if clip.is_frames:
         args += ["--frame_dir_fps", f"{s.frame_dir_fps:g}"]
         if frames_are_linear(clip, s) and clip.input_color_space == "legacy":
@@ -106,7 +129,16 @@ def infer_args(clip: Clip, s: JobSettings, output_dir: Path) -> list[str]:
             args.append("--low_vram")
         args += ["--hann_chunk", str(s.hann_chunk), "--hann_stride", str(s.hann_stride)]
     args += ["--temp_dir", s.temp_dir]
-    if s.num_frames > 0:
+    in_frame, out_frame = getattr(clip, "in_frame", None), getattr(clip, "out_frame", None)
+    error = frame_range_error(in_frame, out_frame)
+    if error:
+        raise ValueError(error)
+    if in_frame is not None or out_frame is not None:
+        # The clip's own In/Out replaces the global quick-test range.
+        args += ["--start_frame", str(in_frame or 0)]
+        if out_frame is not None:
+            args += ["--num_frames", str(out_frame - (in_frame or 0) + 1)]
+    elif s.num_frames > 0:
         args += ["--num_frames", str(s.num_frames), "--start_mode", s.start_mode]
     return args
 
@@ -122,3 +154,33 @@ def python_exe() -> str:
 
 def command_line(argv: list[str]) -> str:
     return subprocess.list2cmdline(argv)
+
+
+def resolve_settings(clip_settings: JobSettings | None, defaults: JobSettings) -> JobSettings:
+    """The settings a clip runs with: its own, plus the app-level fields."""
+    base = clip_settings if clip_settings is not None else defaults
+    return replace(base, outputs=list(base.outputs),
+                   temp_dir=defaults.temp_dir, output_parent=defaults.output_parent)
+
+
+def frame_range_error(in_frame, out_frame) -> str:
+    """Why an In/Out pair is unusable, or "" when it is fine (None = open end)."""
+    for name, value in (("In", in_frame), ("Out", out_frame)):
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int):
+            return f"{name} frame must be an integer"
+        if not 0 <= value <= MAX_FRAME:
+            return f"{name} frame must be between 0 and {MAX_FRAME}"
+    if in_frame is not None and out_frame is not None and out_frame < in_frame:
+        return f"Out frame {out_frame} is before In frame {in_frame}"
+    return ""
+
+
+def settings_summary(s: JobSettings) -> str:
+    """A compact one-line description for tooltips: format and internal resolution."""
+    fmt = {"video": "H.264", "prores": "ProRes", "exr": "EXR"}.get(s.output_format, s.output_format)
+    parts = [fmt]
+    if s.model_scale < 0.999:
+        parts.append(f"{s.model_scale:.2f}x res")
+    return " · ".join(parts)

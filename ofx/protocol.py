@@ -1,9 +1,16 @@
 """Local, bounded float32 RGBA transport. No pickle, commands, or file paths.
 
 All values are little-endian. Rows run top to bottom and RGB is straight.
-Request: magic[8], width/u32, height/u32, channels/u32, flags/u32,
-despill/f32, payload_bytes/u32, then RGBA float32 pixels.
+Request v2 (44 bytes, magic CK2REQ02): width/u32, height/u32, channels/u32 (=4),
+flags/u32 (bit0 LINEAR, bit1 LOW_MEMORY), despill/f32 (0..1), payload_bytes/u32,
+model_scale/f32 (0.25..1.0), despill_color/u32 (0 auto, 1 green, 2 blue),
+despill_method/u32 (0 average, 1 max, 2 min), then RGBA float32 pixels.
+Request v1 (32 bytes, magic CK2REQ01) stops after payload_bytes. It keeps its
+old meaning: model_scale 1.0, green/average despill, low-memory mode, and only
+the LINEAR flag.
 Response: magic[8], status/u32, payload_bytes/u32, then pixels or UTF-8 error.
+Frames are limited to 8192 per side and 8192*8192 pixels (1 GiB of payload,
+which fits the u32 length field).
 """
 from __future__ import annotations
 
@@ -15,15 +22,27 @@ import select
 import stat
 import struct
 import sys
+from dataclasses import dataclass
 from functools import lru_cache
 
-REQUEST = struct.Struct("<8sIIIIfI")
+REQUEST_V1 = struct.Struct("<8sIIIIfI")
+REQUEST_V2 = struct.Struct("<8sIIIIfIfII")
+REQUEST = REQUEST_V2
 RESPONSE = struct.Struct("<8sII")
-REQUEST_MAGIC = b"CK2REQ01"
+REQUEST_MAGIC_V1 = b"CK2REQ01"
+REQUEST_MAGIC_V2 = b"CK2REQ02"
+REQUEST_MAGIC = REQUEST_MAGIC_V2
 RESPONSE_MAGIC = b"CK2RES01"
-MAX_PIXELS = 4096 * 4096
+MAX_SIDE = 8192
+MAX_PIXELS = MAX_SIDE * MAX_SIDE
+BYTES_PER_PIXEL = 16
+assert MAX_PIXELS * BYTES_PER_PIXEL < 2 ** 32  # payload size fits in u32
 MAX_ERROR = 16384
 LINEAR = 1
+LOW_MEMORY = 2
+MIN_SCALE, MAX_SCALE = 0.25, 1.0
+COLOR_CODES = ("auto", "green", "blue")
+METHOD_CODES = ("average", "max", "min")
 MAX_SOCKET_PATH_BYTES = 103 if sys.platform == "darwin" else 107
 
 
@@ -76,17 +95,60 @@ def receive(sock: socket.socket, count: int) -> bytes:
     return data
 
 
-def parse_request(header: bytes) -> tuple[int, int, int, float, int]:
-    magic, width, height, channels, flags, despill, size = REQUEST.unpack(header)
-    if magic != REQUEST_MAGIC or channels != 4 or flags & ~LINEAR:
+@dataclass(frozen=True)
+class Request:
+    width: int
+    height: int
+    linear: bool
+    low_memory: bool
+    despill: float
+    payload_bytes: int
+    model_scale: float = 1.0
+    color: str = "green"
+    method: str = "average"
+
+
+def read_request_header(sock: socket.socket) -> bytes:
+    """Read a complete v1 or v2 header, choosing the length from the magic."""
+    magic = receive(sock, 8)
+    if magic == REQUEST_MAGIC_V2:
+        size = REQUEST_V2.size
+    elif magic == REQUEST_MAGIC_V1:
+        size = REQUEST_V1.size
+    else:
         raise ValueError("Unsupported CorridorKey protocol or pixel format")
-    if not (1 <= width <= 8192 and 1 <= height <= 8192 and width * height <= MAX_PIXELS):
-        raise ValueError("Frame exceeds the supported limit of 16 megapixels / 8192 per side")
-    if size != width * height * 16:
+    return bytes(magic) + bytes(receive(sock, size - 8))
+
+
+def parse_request(header: bytes) -> Request:
+    magic = bytes(header[:8])
+    if magic == REQUEST_MAGIC_V2 and len(header) == REQUEST_V2.size:
+        (_, width, height, channels, flags, despill, size,
+         scale, color, method) = REQUEST_V2.unpack(header)
+        allowed = LINEAR | LOW_MEMORY
+        if color >= len(COLOR_CODES) or method >= len(METHOD_CODES):
+            raise ValueError("Unsupported despill colour or method")
+        if not math.isfinite(scale) or not MIN_SCALE <= scale <= MAX_SCALE:
+            raise ValueError("Internal resolution scale must be between 0.25 and 1.0")
+        color_name, method_name = COLOR_CODES[color], METHOD_CODES[method]
+    elif magic == REQUEST_MAGIC_V1 and len(header) == REQUEST_V1.size:
+        _, width, height, channels, flags, despill, size = REQUEST_V1.unpack(header)
+        allowed = LINEAR
+        scale, color_name, method_name = 1.0, "green", "average"
+    else:
+        raise ValueError("Unsupported CorridorKey protocol or pixel format")
+    if channels != 4 or flags & ~allowed:
+        raise ValueError("Unsupported CorridorKey protocol or pixel format")
+    if magic == REQUEST_MAGIC_V1:
+        flags |= LOW_MEMORY  # v1 always ran in low-memory mode
+    if not (1 <= width <= MAX_SIDE and 1 <= height <= MAX_SIDE and width * height <= MAX_PIXELS):
+        raise ValueError("Frame exceeds the supported limit of 8192 per side / 67 megapixels")
+    if size != width * height * BYTES_PER_PIXEL:
         raise ValueError("Invalid RGBA payload length")
     if not math.isfinite(despill) or not 0 <= despill <= 1:
         raise ValueError("Despill must be between zero and one")
-    return width, height, flags, despill, size
+    return Request(width, height, bool(flags & LINEAR), bool(flags & LOW_MEMORY),
+                   despill, size, scale, color_name, method_name)
 
 
 def send_error(sock: socket.socket, error: Exception) -> None:

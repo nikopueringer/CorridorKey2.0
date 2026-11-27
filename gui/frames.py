@@ -125,8 +125,15 @@ def _linear_display8(img: np.ndarray, transform: bool | str = True) -> np.ndarra
     return np.ascontiguousarray((np.clip(_srgb_encode(rgb), 0, 1) * 255 + .5).astype(np.uint8))
 
 
-def _camera_checker8(img: np.ndarray, profile_id: str, transform: bool | str = True) -> np.ndarray:
+def _camera_checker8(img: np.ndarray, profile_id: str, transform: bool | str = True,
+                     premultiplied: bool = False) -> np.ndarray:
     codes = _camera_codes_from_bgr(img)
+    if premultiplied and img.ndim == 3 and img.shape[2] >= 4:
+        # The engine premultiplied the camera-encoded codes; recover straight
+        # codes before the camera decode, which is not linear in alpha.
+        peak = np.iinfo(img.dtype).max if np.issubdtype(img.dtype, np.integer) else 1.0
+        a = (img[:, :, 3].astype(np.float32) / peak)[:, :, None]
+        codes = np.where(a > 1e-6, codes / np.maximum(a, 1e-6), 0.0).astype(np.float32)
     working = decode_to_working(codes, profile_id)
     alpha = (img[:, :, 3].astype(np.float32) / (np.iinfo(img.dtype).max
              if np.issubdtype(img.dtype, np.integer) else 1.0)
@@ -135,13 +142,27 @@ def _camera_checker8(img: np.ndarray, profile_id: str, transform: bool | str = T
     return to_cutout_checker8(linear_bgra, linear=True, display_transform=transform)
 
 
+def alpha_mode_of(entry: dict | None) -> str:
+    """"premultiplied" or "straight" from a manifest output entry (older
+    renders have "alpha": "straight" or nothing)."""
+    if isinstance(entry, dict):
+        mode = entry.get("alpha_mode") or entry.get("alpha")
+        if mode == "premultiplied":
+            return "premultiplied"
+    return "straight"
+
+
 def to_cutout_checker8(img: np.ndarray, checker_size: int = 16, linear: bool = False,
                        source_transfer: str | None = None,
-                       display_transform: bool | str = True) -> np.ndarray:
-    """Composite a straight-alpha cutout over a checker in linear light.
+                       display_transform: bool | str = True,
+                       premultiplied: bool = False) -> np.ndarray:
+    """Composite a cutout over a checker in linear light.
 
     By default, integer cutouts are display-coded sRGB and floating point EXRs
     are scene-linear. A sidecar can explicitly override that transfer function.
+    Straight alpha: rgb*a + bg*(1-a). Premultiplied: rgb + bg*(1-a), in the
+    domain the engine premultiplied in (encoded values for display-coded
+    video, linear light for EXR/linear sources).
     """
     if img.ndim == 2:
         img = img[:, :, None]
@@ -165,16 +186,25 @@ def to_cutout_checker8(img: np.ndarray, checker_size: int = 16, linear: bool = F
             else:
                 alpha = np.ones(tile.shape[:2], dtype=np.float32)
         foreground = bgr.astype(np.float32) / scale
-        if source_transfer == "srgb" or (source_transfer is None and integer and not linear):
-            foreground = _srgb_decode(foreground)
-        if isinstance(display_transform, str) and display_transform != "legacy":
-            from corridorkey.display_mapping import map_scene_to_display_linear
-            foreground = map_scene_to_display_linear(foreground[..., ::-1], display_transform)[..., ::-1]
+        encoded = source_transfer == "srgb" or (source_transfer is None and integer and not linear)
+        mapping = isinstance(display_transform, str) and display_transform != "legacy"
         row = np.arange(top, bottom, dtype=np.uint32)[:, None] // checker_size
         light = ((row + columns) & 1) == 0
         checker = np.where(light[:, :, None], 0.72, 0.48).astype(np.float32)
         alpha = np.clip(alpha, 0.0, 1.0)[:, :, None]
-        composite = foreground * alpha + _srgb_decode(checker) * (1.0 - alpha)
+        if premultiplied and encoded:
+            composite = _srgb_decode(foreground + checker * (1.0 - alpha))
+            if mapping:
+                from corridorkey.display_mapping import map_scene_to_display_linear
+                composite = map_scene_to_display_linear(composite[..., ::-1], display_transform)[..., ::-1]
+        else:
+            if encoded:
+                foreground = _srgb_decode(foreground)
+            if mapping:
+                from corridorkey.display_mapping import map_scene_to_display_linear
+                foreground = map_scene_to_display_linear(foreground[..., ::-1], display_transform)[..., ::-1]
+            background = _srgb_decode(checker) * (1.0 - alpha)
+            composite = foreground + background if premultiplied else foreground * alpha + background
         rgb[top:bottom] = (_srgb_encode(composite) * 255 + 0.5).astype(np.uint8)
     return np.ascontiguousarray(rgb[:, :, ::-1])
 
@@ -190,6 +220,7 @@ class FrameSource:
         self.linear_float = linear_float
         self.cutout = cutout
         self.cutout_linear = cutout_linear
+        self.alpha_mode = alpha_mode_of(manifest_entry)
         self.profile_id = profile_id
         self.display_transform = display_transform
         self.input_range = input_range
@@ -358,21 +389,23 @@ class FrameSource:
     def read(self, index: int) -> np.ndarray:
         if self._interrupted.is_set():
             raise OSError("Frame decode stopped")
+        premult = self.alpha_mode == "premultiplied"
         if self.cutout and self.files is None:
             image = self._read_video_cutout(index)
             if self.profile_id != "legacy":
                 if self.profile_id in PROFILES:
-                    return _camera_checker8(image, self.profile_id, self.display_transform)
+                    return _camera_checker8(image, self.profile_id, self.display_transform, premult)
                 transfer = "linear" if self.profile_id == "linear_rec709" else "srgb"
                 return to_cutout_checker8(image, linear=transfer == "linear", source_transfer=transfer,
-                                         display_transform=self.display_transform)
-            return to_cutout_checker8(image, linear=self.cutout_linear)
+                                         display_transform=self.display_transform,
+                                         premultiplied=premult)
+            return to_cutout_checker8(image, linear=self.cutout_linear, premultiplied=premult)
         if self.cutout and self.files is not None and self.profile_id in PROFILES and self.profile_id != "legacy":
             data = np.fromfile(str(self.files[index]), dtype=np.uint8)
             img = cv2.imdecode(data, cv2.IMREAD_UNCHANGED)
             if img is None:
                 raise OSError(f"Cannot decode frame {index + 1}")
-            return _camera_checker8(img, self.profile_id, self.display_transform)
+            return _camera_checker8(img, self.profile_id, self.display_transform, premult)
         if ((self.profile_id in PROFILES and self.profile_id != "legacy")
                 or (self.profile_id == "linear_rec709" and self.files is None)):
             if self.files is not None:
@@ -404,16 +437,18 @@ class FrameSource:
             return _camera_display8(codes, self.profile_id, self.display_transform)
         if self.profile_id == "linear_rec709":
             if self.cutout:
-                return to_cutout_checker8(img, linear=True, display_transform=self.display_transform)
+                return to_cutout_checker8(img, linear=True, display_transform=self.display_transform,
+                                         premultiplied=premult)
             return _linear_display8(img, self.display_transform)
         if self.profile_id in ("srgb", "matte"):
             if self.cutout:
                 return to_cutout_checker8(img, linear=False, source_transfer="srgb",
-                                         display_transform=self.display_transform)
+                                         display_transform=self.display_transform,
+                                         premultiplied=premult)
             if self.profile_id == "srgb" and isinstance(self.display_transform, str):
                 return _camera_display8(_camera_codes_from_bgr(img), "srgb", self.display_transform)
             return to_rgb8(img, linear_float=False)
-        return (to_cutout_checker8(img, linear=self.cutout_linear)
+        return (to_cutout_checker8(img, linear=self.cutout_linear, premultiplied=premult)
                 if self.cutout else to_rgb8(img, self.linear_float))
 
     def _read_video_cutout(self, index: int) -> np.ndarray:

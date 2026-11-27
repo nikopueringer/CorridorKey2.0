@@ -17,6 +17,7 @@ class ResolveEngine(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.proc: QProcess | None = None
+        self.ready = False  # True once the worker has loaded the model
         self._buffer = ""
 
     def start(self):
@@ -44,6 +45,7 @@ class ResolveEngine(QObject):
         for line in lines:
             self.log.emit(line)
             if line.startswith("CK_ENGINE_READY "):
+                self.ready = True
                 self.changed.emit("Resolve engine ready")
 
     def _error(self, error):
@@ -56,6 +58,7 @@ class ResolveEngine(QObject):
         if self._buffer:
             self.log.emit(self._buffer)
         proc, self.proc = self.proc, None
+        self.ready = False
         if proc:
             proc.deleteLater()
         self.changed.emit("Resolve engine stopped" if code == 0 else "Resolve engine exited; see log")

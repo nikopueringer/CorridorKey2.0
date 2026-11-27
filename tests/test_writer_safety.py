@@ -27,7 +27,7 @@ def _u16_rgba_frames(count=1):
 
 def test_exr_writer_reports_successfully_written_frames_and_repeated_close(tmp_path):
     writer = ExrSequenceWriter(str(tmp_path / "exr-success"), 25, (2, 2),
-                               dtype="float", maxsize=1)
+                               dtype="float", maxsize=1, workers=1)
     writer.write_many(_float_frames(3))
     writer.release()
     assert writer.written_frames == 3
@@ -47,7 +47,7 @@ def test_exr_disk_failure_wakes_blocked_producer_and_release_is_idempotent(
 
     monkeypatch.setattr("corridorkey.video_io.cv2.imwrite", fail_imwrite)
     writer = ExrSequenceWriter(str(tmp_path / "exr"), 25, (2, 2),
-                               dtype="float", maxsize=1)
+                               dtype="float", maxsize=1, workers=1)
     writer.write_many(_float_frames())
     assert entered.wait(2)
     writer.write_many(_float_frames())  # fill the one-slot queue

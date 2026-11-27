@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import gc
 import json
+import math
 import os
 import sys
 import tempfile
@@ -14,8 +16,19 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import color_utils as cu
+from . import despill as despill_mod
+from .foundations import drop_unused_foundation_parts
 from .model import CorridorKeyV3
 from .device import area_resize, empty_cache, memory_budget_gb, model_device, synchronize
+from .estimates import (  # noqa: F401  (re-exported; torch-free module)
+    _VRAM_MARGIN_GB,
+    _VRAM_MARGIN_SCALE,
+    _VRAM_PEAK_GB,
+    _interp,
+    estimate_peak_vram_gb,
+    estimate_render_requirements,
+    select_vram_profile,
+)
 from .mps_attention import available as native_attention_available
 from .mps_linear import preserve_mps_linear_bias
 from .outputs import OutputSnapshot, OutputTransaction, contained_path, merge_manifest, validate_destination
@@ -34,7 +47,9 @@ from .video_io import (
     none_path,
     probe_frame_dir_meta,
     probe_video_meta,
+    ceil_to_multiple,
     raw_clip_name,
+    scaled_hw,
     safe_remove,
     taper_weights,
     window_starts,
@@ -113,10 +128,19 @@ class InferenceConfig:
     model_scale: float = 1.0
     num_frames: int = -1
     start_mode: str = "begin"
+    # >= 0 selects the explicit range [start_frame, start_frame + num_frames)
+    # (num_frames <= 0: to the end) and overrides start_mode.
+    start_frame: int = -1
     seed: int = 0
     low_vram: bool = False
     # Pick hann_chunk/hann_stride/low_vram per clip from free GPU memory.
     auto_vram: bool = False
+    # Written by apply_auto_vram: the estimate of the chosen profile, and (after
+    # an out-of-memory failure) the estimate that profile must stay below.
+    vram_estimate_gb: float | None = None
+    vram_ceiling_gb: float | None = None
+    # Threads that compress/write EXR frames per output (None: min(4, CPUs)).
+    exr_workers: int | None = None
     low_vram_foundation_chunk: int = 4
     low_vram_mlp_chunk_tokens: int = 65536
     low_vram_enc_frame_chunk: int = 1
@@ -132,6 +156,10 @@ class InferenceConfig:
     frame_dir_linear: bool = False
     cutout_linear: bool = False
     despill_strength: float = 0.5
+    despill_color: str = "auto"      # auto | green | blue
+    despill_method: str = "average"  # average | max | min
+    # Multiply Cutout RGB by alpha (EXR and ProRes 4444). Default is straight.
+    cutout_premultiplied: bool = False
     output_format: str = "video"
     preview_format: str = "match"
     exr_dtype: str = "half"
@@ -143,6 +171,16 @@ class InferenceConfig:
 
     def validate(self) -> None:
         from .display_mapping import PRESETS
+        try:
+            scale = float(self.model_scale)
+        except (TypeError, ValueError):
+            raise ValueError(f"model_scale must be a number, got {self.model_scale!r}")
+        if not math.isfinite(scale) or not 0.25 <= scale <= 1.0:
+            raise ValueError(
+                f"model_scale must be between 0.25 and 1.0, got {self.model_scale!r}")
+        despill_mod.validate(self.despill_color, self.despill_method)
+        if int(self.start_frame) < -1:
+            raise ValueError(f"start_frame must be >= 0 (or -1 for auto), got {self.start_frame}")
         if self.display_mapping not in ("legacy", *PRESETS):
             raise ValueError(f"unsupported display mapping: {self.display_mapping}")
         # Older saved jobs/API callers may still request "all". Keep them
@@ -175,68 +213,12 @@ class InferenceConfig:
         return output in {"fg", "cutout"} and self.color_output == "processed_working"
 
 
-# Peak GPU memory in GiB by megapixels of model input, measured at each Hann
-# chunk size. Keys are low_vram False/True.
-_VRAM_PEAK_GB = {
-    False: ((8, 24, 48, 80), (
-        (0.98, (6.19, 7.52, 9.77, 12.89)),
-        (2.21, (7.50, 11.33, 18.66, 24.89)),
-        (3.93, (9.06, 14.78, 23.92, 33.19)),
-        (8.36, (13.94, 25.96, 45.15, 70.45)),
-    )),
-    True: ((1, 2, 4, 8, 24, 48, 80), (
-        (0.98, (2.71, 2.78, 2.94, 3.25, 4.54, 6.57, 9.50)),
-        (2.21, (2.80, 2.97, 3.35, 4.12, 7.69, 13.20, 20.56)),
-        (3.93, (2.92, 3.23, 3.85, 5.09, 10.09, 17.57, 27.75)),
-        (8.36, (3.25, 3.92, 5.28, 8.38, 20.78, 39.66, 64.65)),
-    )),
-}
-_VRAM_MARGIN_SCALE = 1.1
-_VRAM_MARGIN_GB = 0.3
-
-
-def _interp(x: float, points) -> float:
-    """Piecewise-linear through (x, y) points, extrapolating past the ends."""
-    points = list(points)
-    for (x0, y0), (x1, y1) in zip(points, points[1:]):
-        if x <= x1 or (x1, y1) == points[-1]:
-            return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
-    return points[0][1]
-
-
-def estimate_peak_vram_gb(megapixels: float, frames: int, low_vram: bool) -> float:
-    """Estimated peak GPU memory for a Hann window of `frames` frames."""
-    chunks, rows = _VRAM_PEAK_GB[low_vram]
-    frames = max(frames, chunks[0])
-    per_chunk = [
-        max(_interp(megapixels, [(mp, peaks[i]) for mp, peaks in rows]), rows[0][1][i])
-        for i in range(len(chunks))
-    ]
-    return _interp(frames, zip(chunks, per_chunk))
-
-
-def select_vram_profile(shape_hw, num_frames: int, budget_gb: float):
-    """Largest Hann window that fits `budget_gb`, as (chunk, stride, low_vram, estimate).
-
-    Bigger windows give better temporal consistency, and low-VRAM mode is
-    exact, so a larger low-VRAM window is preferred over a smaller normal one.
-    Falls back to a single-frame window when nothing is estimated to fit.
-    """
-    megapixels = shape_hw[0] * shape_hw[1] / 1e6
-    for chunk in reversed(_VRAM_PEAK_GB[True][0]):
-        for low_vram in (False, True):
-            if chunk not in _VRAM_PEAK_GB[low_vram][0]:
-                continue
-            estimate = estimate_peak_vram_gb(megapixels, min(chunk, num_frames), low_vram)
-            if estimate * _VRAM_MARGIN_SCALE + _VRAM_MARGIN_GB <= budget_gb:
-                return chunk, max(1, chunk // 2), low_vram, estimate
-    return 1, 1, True, estimate
-
-
 def apply_auto_vram(cfg: InferenceConfig, shape_hw, num_frames: int, device="cuda") -> None:
     budget_gb = memory_budget_gb(device)
-    chunk, stride, low_vram, estimate = select_vram_profile(shape_hw, num_frames, budget_gb)
+    chunk, stride, low_vram, estimate = select_vram_profile(
+        shape_hw, num_frames, budget_gb, ceiling_gb=cfg.vram_ceiling_gb)
     cfg.hann_chunk, cfg.hann_stride, cfg.low_vram = chunk, stride, low_vram
+    cfg.vram_estimate_gb = estimate
     if torch.device(device).type == "mps" and low_vram:
         # CUDA-sized batches retain much larger attention intermediates on MPS.
         # This applies only to automatic memory selection. Explicit Hann or
@@ -350,6 +332,8 @@ def load_model(paths: RuntimePaths, device: str = "cuda") -> CorridorKeyV3:
                 for p in module.parameters(recurse=False):
                     p.data = p.data.to(torch.bfloat16)
     del ckpt
+    # FrozenFoundations only calls moge.encoder; free the neck and heads.
+    drop_unused_foundation_parts(model)
     return model
 
 
@@ -494,14 +478,37 @@ def precompute_foundations_to_memmap(model, source, meta, prefix: Path,
     return paths
 
 
+def _module_device(module):
+    for p in module.parameters():
+        return p.device
+    return None
+
+
+def _move_if_needed(module, device) -> bool:
+    """Move `module` to `device` unless it is already there. True if moved."""
+    current = _module_device(module)
+    if current is not None and current.type == torch.device(device).type and (
+            torch.device(device).index in (None, current.index)):
+        return False
+    module.to(device)
+    return True
+
+
 def _phase1_setup(model, *, stage1_on_gpu: bool = True):
     device = model_device(model)
-    model.foundations.to(device)
-    # Low-VRAM mode precomputes foundation features first, so stage 1 waits on CPU.
     if stage1_on_gpu:
-        model.stage1.to(device)
-    else:
-        model.stage1.cpu()
+        # Normal mode keeps foundations, stage 1 and stage 2 resident for the
+        # whole render (and across calls, e.g. the per-frame OFX worker); only
+        # modules left elsewhere by an earlier low-VRAM run are moved.
+        _move_if_needed(model.foundations, device)
+        _move_if_needed(model.stage1, device)
+        if _move_if_needed(model.stage2, device):
+            empty_cache(device)
+        return
+    # Low-VRAM mode precomputes foundation features first, so stage 1 and
+    # stage 2 wait on CPU.
+    model.foundations.to(device)
+    model.stage1.cpu()
     model.stage2.cpu()
     empty_cache(device)
 
@@ -696,12 +703,13 @@ def _crop_native_torch(x: torch.Tensor, meta: dict) -> torch.Tensor:
     return x[..., pad_t:pad_t + h, pad_l:pad_l + w]
 
 
-def _resize_output_torch(x: torch.Tensor, meta: dict) -> torch.Tensor:
-    if tuple(meta["model_native_hw"]) == tuple(meta["output_hw"]):
+def _resize_output_torch(x: torch.Tensor, meta: dict, mode: str = "bilinear") -> torch.Tensor:
+    """Upsample a cropped model-resolution NCHW tensor to the native output size."""
+    out_hw = tuple(int(v) for v in meta["output_hw"])
+    if tuple(int(v) for v in meta["model_native_hw"]) == out_hw:
         return x
-    raise RuntimeError(
-        "optimized runtime render path requires native model_scale=1.0; "
-        "non-native scaling would need explicit Lanczos output rendering")
+    kwargs = {} if mode == "nearest" else {"align_corners": False}
+    return F.interpolate(x, size=out_hw, mode=mode, **kwargs)
 
 
 def _linear_adjust_inverse_torch(linear: torch.Tensor, meta: dict) -> torch.Tensor:
@@ -714,16 +722,55 @@ def _linear_adjust_inverse_torch(linear: torch.Tensor, meta: dict) -> torch.Tens
 
 
 def _despill_average_torch(fg: torch.Tensor, strength: float = 0.5) -> torch.Tensor:
-    if strength <= 0.0:
-        return fg
-    r = fg[:, 0:1]
-    g = fg[:, 1:2]
-    b = fg[:, 2:3]
-    spill = (g - (r + b) * 0.5).clamp(min=0.0)
-    full = torch.cat([r + spill * 0.5, g - spill, b + spill * 0.5], dim=1)
-    if strength >= 1.0:
-        return full
-    return fg * (1.0 - strength) + full * strength
+    """Historical green/average despill (thin wrapper over corridorkey.despill)."""
+    return despill_mod.despill_torch(fg, strength, "green", "average")
+
+
+def _premultiply_cutout(frames: np.ndarray) -> np.ndarray:
+    """Multiply BGRA cutout RGB by alpha in whatever domain the values are in.
+
+    Video arrays are already encoded (sRGB or linear) uint16, so this
+    premultiplies the encoded values, as compositors expect for ProRes 4444.
+    EXR arrays are scene-linear float, premultiplied in linear light.
+    """
+    out = np.array(frames, copy=True)
+    alpha = frames[..., 3:4]
+    if frames.dtype == np.uint16:
+        rgb = frames[..., :3].astype(np.float32) * (alpha.astype(np.float32) / 65535.0)
+        out[..., :3] = np.rint(rgb).astype(np.uint16)
+    else:
+        out[..., :3] = frames[..., :3] * alpha
+    return out
+
+
+def _sample_first_frame_rgb(input_path, meta: dict, reader_kind: str):
+    """Subsampled model-resolution display RGB (HWC float) of the first frame."""
+    iterator = iter_video_frame_chunks if reader_kind == "video" else iter_frame_dir_chunks
+    chunks = iterator(str(input_path), meta, chunk_size=1, need_model=False, view="review")
+    try:
+        item = next(chunks, None)
+    finally:
+        chunks.close()
+    if item is None:
+        return None
+    frame = _crop_native_torch(item[2][0].float(), meta)
+    return frame.permute(1, 2, 0)[::4, ::4].contiguous().numpy()
+
+
+def resolve_despill_color(color: str, input_path, meta: dict, reader_kind: str,
+                          *, sample: bool = True) -> str:
+    """Resolve "auto" once per clip from the first processed frame."""
+    despill_mod.validate(color, "average")
+    if color != "auto":
+        return color
+    rgb = None
+    if sample:
+        try:
+            rgb = _sample_first_frame_rgb(input_path, meta, reader_kind)
+        except Exception as exc:
+            print(f"  [WARNING] Could not sample frame for despill colour detection "
+                  f"({exc}); assuming green.")
+    return despill_mod.resolve_color("auto", rgb)
 
 
 def _srgb_to_bgr_uint16_cpu(x: torch.Tensor) -> np.ndarray:
@@ -756,7 +803,12 @@ def _processed_foreground_torch(meta: dict, logits: torch.Tensor) -> torch.Tenso
     model_rgb = _crop_native_torch(logits[:, 1:4].float(), meta)
     linear = _linear_adjust_inverse_torch(cu.asinh_to_linear(model_rgb), meta)
     linear = _resize_output_torch(linear, meta)
-    return _despill_average_torch(linear, strength=float(meta.get("despill_strength", 0.5)))
+    color = meta.get("despill_color", "green")
+    if color == "auto":
+        color = "green"
+    return despill_mod.despill_torch(
+        linear, float(meta.get("despill_strength", 0.5)), color,
+        meta.get("despill_method", "average"))
 
 
 def _render_predictions_exr_torch(meta: dict, outputs: set[str],
@@ -771,7 +823,7 @@ def _render_predictions_exr_torch(meta: dict, outputs: set[str],
     """
     alpha_model = logits[:, 0:1].float()
     pa_model = _crop_native_torch(alpha_model, meta).clamp(0.0, 1.0)
-    pa = _resize_output_torch(pa_model, meta).clamp(0.0, 1.0)
+    pa = _resize_output_torch(pa_model, meta, "bicubic").clamp(0.0, 1.0)
     rendered: dict[str, np.ndarray] = {}
     if "alpha" in outputs:
         rendered["alpha"] = (pa.permute(0, 2, 3, 1)
@@ -802,7 +854,7 @@ def _render_predictions_torch(meta: dict, outputs: set[str],
     """
     alpha_model = logits[:, 0:1].float()
     pa_model = _crop_native_torch(alpha_model, meta).clamp(0.0, 1.0)
-    pa = _resize_output_torch(pa_model, meta).clamp(0.0, 1.0)
+    pa = _resize_output_torch(pa_model, meta, "bicubic").clamp(0.0, 1.0)
     rendered: dict[str, np.ndarray] = {}
     if "alpha" in outputs:
         rendered["alpha"] = _srgb_to_bgr_uint16_cpu(pa.expand(-1, 3, -1, -1))
@@ -929,15 +981,64 @@ def _encode_rendered_camera_source(rendered: dict[str, np.ndarray],
     return rendered
 
 
+def is_out_of_memory(exc: BaseException) -> tuple[bool, str]:
+    """(is_oom, device label) for CUDA and Metal allocation failures."""
+    cls = getattr(torch, "OutOfMemoryError", None)
+    if cls is not None and isinstance(exc, cls):
+        return True, "CUDA"
+    cuda_cls = getattr(torch.cuda, "OutOfMemoryError", None)
+    if cuda_cls is not None and isinstance(exc, cuda_cls):
+        return True, "CUDA"
+    if isinstance(exc, RuntimeError) and "MPS backend out of memory" in str(exc):
+        return True, "MPS"
+    return False, ""
+
+
+MAX_OOM_RETRIES = 3
+
+
 def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                   writer_cfg: WriterConfig, *, initial_hint_path: str | None,
                   hint_video_path: str | None):
+    """Run inference. With cfg.auto_vram an out-of-memory failure restarts the
+    clip with a smaller Hann window (then low-VRAM mode), a bounded number of
+    times. Each attempt cleans up its own writers, staging and scratch files.
+    """
     cfg.validate()
     validate_destination(Path(output_dir), input_path)
     # Half EXR cannot retain adjacent 16-bit source codes. Apply the same
     # fidelity guarantee to CLI/API callers as to the desktop output control.
+    # Any cfg copy is made here, before the loop, so the object that
+    # apply_auto_vram mutates is the one the retry loop reads.
     if cfg.color_output == "source_rgb" and cfg.exr_dtype != "float":
         cfg = replace(cfg, exr_dtype="float")
+    kwargs = {"initial_hint_path": initial_hint_path, "hint_video_path": hint_video_path}
+    device = model_device(model)
+    attempts = 0
+    while True:
+        failed_profile = (cfg.hann_chunk, cfg.low_vram)
+        try:
+            return _run_inference_once(
+                model, input_path, output_dir, cfg, writer_cfg, **kwargs)
+        except Exception as exc:
+            oom, label = is_out_of_memory(exc)
+            if (not oom or not cfg.auto_vram or attempts >= MAX_OOM_RETRIES
+                    or cfg.vram_estimate_gb is None
+                    or failed_profile == (1, True)):
+                raise
+            attempts += 1
+            cfg.vram_ceiling_gb = cfg.vram_estimate_gb
+            print(f"  [AUTO VRAM] {label} out of memory at hann_chunk={failed_profile[0]}, "
+                  f"low_vram={failed_profile[1]}; retrying with a smaller profile "
+                  f"(attempt {attempts}/{MAX_OOM_RETRIES}).", flush=True)
+        # Past the except block, so the traceback no longer pins GPU tensors.
+        gc.collect()
+        empty_cache(device)
+
+
+def _run_inference_once(model, input_path: str, output_dir: str, cfg: InferenceConfig,
+                        writer_cfg: WriterConfig, *, initial_hint_path: str | None,
+                        hint_video_path: str | None):
     device = model_device(model)
     input_path = str(input_path)
     output_dir = str(output_dir)
@@ -950,7 +1051,8 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
         meta = probe_frame_dir_meta(
             input_path, num_frames=cfg.num_frames,
             shape_quantum=cfg.shape_quantum, fps=cfg.frame_dir_fps,
-            exr_linear=cfg.frame_dir_linear, model_scale=cfg.model_scale)
+            exr_linear=cfg.frame_dir_linear, model_scale=cfg.model_scale,
+            start_frame=cfg.start_frame)
         if (cfg.input_color_space == "legacy" and not cfg.frame_dir_linear
                 and meta["frame_paths"]
                 and meta["frame_paths"][0].lower().endswith(".exr")):
@@ -970,7 +1072,8 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             linear_brightness=cfg.linear_brightness,
             linear_contrast=cfg.linear_contrast,
             linear_contrast_pivot=cfg.linear_contrast_pivot,
-            decoded_frame_count=decoded_frame_count)
+            decoded_frame_count=decoded_frame_count,
+            start_frame_override=cfg.start_frame)
     if cfg.input_range not in ("auto", "full", "legal"):
         raise ValueError(f"unsupported input range {cfg.input_range!r}")
     if cfg.color_output not in ("processed_working", "processed_source", "source_rgb"):
@@ -1007,6 +1110,16 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
     H_out, W_out = meta["output_hw"]
     meta["cutout_linear"] = cfg.cutout_linear
     meta["despill_strength"] = cfg.despill_strength
+    needs_despill = (effective_color_output != "source_rgb"
+                     and bool(cfg.outputs & {"fg", "cutout", "checker"}))
+    meta["despill_color"] = resolve_despill_color(
+        cfg.despill_color, input_path, meta, reader_kind,
+        sample=needs_despill and cfg.despill_strength > 0.0)
+    meta["despill_method"] = cfg.despill_method
+    if needs_despill:
+        print(f"  Despill: colour={meta['despill_color']}"
+              f"{' (auto)' if cfg.despill_color == 'auto' else ''} "
+              f"method={cfg.despill_method} strength={cfg.despill_strength:g}")
     fps = float(meta["native_fps"])
     clip_name = raw_clip_name(input_path)
     checker = make_checker(H_out, W_out)
@@ -1039,7 +1152,8 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                 writers[name] = ExrSequenceWriter(
                     str(render_dir / f"{clip_name}_{suffix[name]}_exr"),
                     fps, (W_out, H_out), channels=channels,
-                    dtype=cfg.exr_dtype, frame_name=f"{clip_name}_{suffix[name]}")
+                    dtype=cfg.exr_dtype, frame_name=f"{clip_name}_{suffix[name]}",
+                    workers=cfg.exr_workers)
             else:
                 ext = output_extensions[name]
                 channels = 4 if name == "cutout" else 3
@@ -1067,6 +1181,10 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
         render_settings = asdict(cfg)
         render_settings["outputs"] = sorted(cfg.outputs)
         render_settings["temp_dir"] = str(cfg.temp_dir)
+        # Transient auto-VRAM bookkeeping is not a render setting.
+        render_settings.pop("vram_estimate_gb", None)
+        render_settings.pop("vram_ceiling_gb", None)
+        render_settings.pop("exr_workers", None)
         render_settings.update(
             writer=asdict(writer_cfg), output_width=W_out, output_height=H_out,
             hint_first_frame=str(initial_hint_path) if initial_hint_path else None,
@@ -1076,7 +1194,11 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
         source_output_profile = (
             cfg.input_color_space if cfg.input_color_space != "legacy" else
             ("linear_rec709" if is_dir and cfg.frame_dir_linear else "srgb"))
+        alpha_mode = "premultiplied" if cfg.cutout_premultiplied else "straight"
+        cutout_alpha = {}
         for name in cfg.outputs:
+            cutout_alpha = ({"alpha": alpha_mode, "alpha_mode": alpha_mode}
+                            if name == "cutout" else {})
             if name == "alpha":
                 output_profiles[name] = {"profile": "matte", "data": "matte"}
             elif name == "checker":
@@ -1085,14 +1207,14 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             elif effective_color_output in ("processed_source", "source_rgb"):
                 output_profiles[name] = {
                     "profile": source_output_profile,
-                    **({"alpha": "straight"} if name == "cutout" else {}),
+                    **cutout_alpha,
                 }
             else:
                 output_profiles[name] = {
                     "profile": ("linear_rec709" if use_exr else
                                 ("linear_rec709" if name in {"fg", "cutout"} and cfg.cutout_linear
                                  else "srgb")),
-                    **({"alpha": "straight"} if name == "cutout" else {}),
+                    **cutout_alpha,
                 }
             extension = output_extensions[name]
             output_profiles[name]["path"] = f"{clip_name}_{suffix[name]}{extension}"
@@ -1120,6 +1242,14 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             "input_range": cfg.input_range,
             "outputs": output_profiles,
         }
+        if needs_despill:
+            color_manifest["despill"] = {
+                "color": meta["despill_color"],
+                "requested_color": cfg.despill_color,
+                "method": cfg.despill_method,
+                "strength": float(cfg.despill_strength),
+                "outputs": sorted(cfg.outputs & {"fg", "cutout", "checker"}),
+            }
         if (effective_color_output in ("processed_source", "source_rgb")
                 and cfg.outputs & {"fg", "cutout"}
                 and not use_exr):
@@ -1161,9 +1291,9 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             model.stage1.to(device)
             empty_cache(device)
         else:
-            model.stage2.to(device)
+            # _phase1_setup already placed stage 2 on the device.
+            _move_if_needed(model.stage2, device)
             model.stage2.eval()
-            empty_cache(device)
 
         stage2_batch = max(1, int(cfg.stage2_batch))
 
@@ -1171,7 +1301,8 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             absolute_index = int(meta["start_frame"]) + int(relative_index)
             if is_dir:
                 from .camera_video import read_frame_dir_codes
-                return read_frame_dir_codes(meta["frame_paths"][absolute_index])
+                # frame_paths is already sliced to the selected range.
+                return read_frame_dir_codes(meta["frame_paths"][int(relative_index)])
             if source_reader is None:
                 raise RuntimeError("source RGB reader was not initialized")
             return source_reader.read_code_frame(absolute_index)
@@ -1271,6 +1402,8 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                             frames, name,
                             rgb_encoded=effective_color_output != "processed_working",
                             cutout_linear=cfg.cutout_linear)
+                    if name == "cutout" and cfg.cutout_premultiplied:
+                        frames = _premultiply_cutout(frames)
                     writers[name].write_many(frames)
                 del logits, baton_t, rgb_t, baton_np, rendered
 

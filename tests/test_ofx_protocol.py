@@ -5,8 +5,10 @@ import struct
 
 import pytest
 
-from ofx.protocol import (REQUEST, REQUEST_MAGIC, default_socket, parse_request,
-                          private_directory, receive, peer_uid, disconnected)
+from ofx.protocol import (LINEAR, LOW_MEMORY, MAX_PIXELS, REQUEST, REQUEST_MAGIC_V1,
+                          REQUEST_MAGIC_V2, REQUEST_V1, REQUEST_V2, Request, default_socket,
+                          parse_request, private_directory, read_request_header, receive,
+                          peer_uid, disconnected)
 
 
 def test_peer_credentials_and_non_consuming_disconnect_detection():
@@ -22,23 +24,79 @@ def test_peer_credentials_and_non_consuming_disconnect_detection():
         assert disconnected(b)
 
 
-def packet(w=16, h=8, channels=4, flags=0, despill=0.5, size=None):
-    return REQUEST.pack(REQUEST_MAGIC, w, h, channels, flags, despill,
-                        w * h * 16 if size is None else size)
+def packet(w=16, h=8, channels=4, flags=0, despill=0.5, size=None, scale=1.0, color=0, method=0):
+    return REQUEST_V2.pack(REQUEST_MAGIC_V2, w, h, channels, flags, despill,
+                           w * h * 16 if size is None else size, scale, color, method)
 
 
-def test_header():
-    assert REQUEST.size == 32
-    assert parse_request(packet()) == (16, 8, 0, 0.5, 2048)
+def packet_v1(w=16, h=8, channels=4, flags=0, despill=0.5, size=None):
+    return REQUEST_V1.pack(REQUEST_MAGIC_V1, w, h, channels, flags, despill,
+                           w * h * 16 if size is None else size)
+
+
+def test_v2_header():
+    assert REQUEST_V2.size == 44 and REQUEST is REQUEST_V2
+    assert REQUEST_MAGIC_V2 == b"CK2REQ02"
+    assert parse_request(packet()) == Request(16, 8, False, False, 0.5, 2048, 1.0, "auto", "average")
+    got = parse_request(packet(flags=LINEAR | LOW_MEMORY, scale=0.5, color=2, method=1))
+    assert got.linear and got.low_memory and got.model_scale == 0.5
+    assert (got.color, got.method) == ("blue", "max")
+    assert parse_request(packet(color=1, method=2, scale=0.25)).method == "min"
     assert default_socket() == Path(f"/tmp/corridorkey-{os.getuid()}/engine.sock")
 
 
-@pytest.mark.parametrize("kwargs", [{"w": 0}, {"h": 8193}, {"w": 8192, "h": 8192},
-                                   {"channels": 3}, {"flags": 2}, {"despill": float("nan")},
-                                   {"despill": -1}, {"despill": 1.1}, {"size": 1}])
-def test_bad_headers_rejected_before_allocating(kwargs):
+def test_v1_header_keeps_old_semantics():
+    assert REQUEST_V1.size == 32
+    got = parse_request(packet_v1(flags=LINEAR))
+    assert got == Request(16, 8, True, True, 0.5, 2048, 1.0, "green", "average")
+    assert parse_request(packet_v1()).low_memory
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"w": 0}, {"h": 8193}, {"w": 8193, "h": 1}, {"channels": 3}, {"flags": 4}, {"flags": 3 | 8},
+    {"despill": float("nan")}, {"despill": -1}, {"despill": 1.1}, {"size": 1},
+    {"scale": 0.24}, {"scale": 1.01}, {"scale": float("nan")}, {"scale": float("inf")},
+    {"color": 3}, {"method": 3}])
+def test_bad_v2_headers_rejected_before_allocating(kwargs):
     with pytest.raises(ValueError):
         parse_request(packet(**kwargs))
+
+
+@pytest.mark.parametrize("kwargs", [{"w": 0}, {"flags": 2}, {"flags": 4}, {"channels": 5},
+                                    {"despill": 2}, {"size": 3}])
+def test_bad_v1_headers_rejected(kwargs):
+    with pytest.raises(ValueError):
+        parse_request(packet_v1(**kwargs))
+
+
+def test_unknown_magic_and_wrong_length():
+    with pytest.raises(ValueError):
+        parse_request(b"CK2REQ03" + packet()[8:])
+    with pytest.raises(ValueError):
+        parse_request(packet()[:32])
+
+
+def test_size_limits():
+    assert MAX_PIXELS == 8192 * 8192 and MAX_PIXELS * 16 < 2 ** 32
+    assert parse_request(packet(w=8192, h=8192)).payload_bytes == 2 ** 30
+    assert parse_request(packet(w=3456, h=6144)).payload_bytes == 3456 * 6144 * 16
+    assert parse_request(packet(w=8192, h=1)).width == 8192
+    with pytest.raises(ValueError, match="8192"):
+        parse_request(packet(w=8192, h=8193))
+
+
+def test_read_request_header_by_version():
+    for data in (packet(), packet_v1()):
+        a, b = socket.socketpair()
+        with a, b:
+            a.sendall(data + b"pixels")
+            assert read_request_header(b) == data
+            assert receive(b, 6) == b"pixels"
+    a, b = socket.socketpair()
+    with a, b:
+        a.sendall(b"CK2REQ09" + bytes(40))
+        with pytest.raises(ValueError):
+            read_request_header(b)
 
 
 def test_truncated_packet():

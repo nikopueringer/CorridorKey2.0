@@ -9,6 +9,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 from corridorkey.outputs import OUTPUT_SUFFIXES, default_output_dir, read_outputs
 
 from run_interactive import (
@@ -17,6 +18,9 @@ from run_interactive import (
     find_first_frame_hint,
     get_batch_clips,
 )
+
+if TYPE_CHECKING:  # command imports this module
+    from .command import JobSettings
 
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
 # The frame types infer.py reads from a folder (corridorkey.video_io.frame_paths).
@@ -43,6 +47,11 @@ class Clip:
     detail: str = ""
     timing_summary: str = ""
     output_dir: Path | None = None  # where the last run wrote
+    # Per-clip render settings; None = use the panel's defaults.
+    settings: "JobSettings | None" = None
+    # 0-based inclusive frame range to render; None = open start / end.
+    in_frame: int | None = None
+    out_frame: int | None = None
 
     @property
     def name(self) -> str:

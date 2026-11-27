@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from .clips import QUEUED, RUNNING, Clip
+from .command import settings_summary
 from .theme import BRAND, CANVAS, LINE_STRONG, MUTED, STATUS_PILLS, TEXT, font
 
 CLIP_ROLE = Qt.ItemDataRole.UserRole
@@ -185,7 +186,13 @@ class ClipList(QTreeWidget):
         if item is None:
             return
         item.setText(0, clip.name)
-        item.setToolTip(0, str(clip.path))
+        tip = str(clip.path)
+        if clip.settings is not None:
+            tip += "\n" + settings_summary(clip.settings)
+        if clip.in_frame is not None or clip.out_frame is not None:
+            tip += (f"\nFrames {'start' if clip.in_frame is None else clip.in_frame + 1}"
+                    f" to {'end' if clip.out_frame is None else clip.out_frame + 1}")
+        item.setToolTip(0, tip)
         item.setText(1, clip.hint_label)
         item.setToolTip(1, str(clip.hint_path) if clip.hint_path else "No hint")
         item.setText(STATUS_COLUMN, clip.status)

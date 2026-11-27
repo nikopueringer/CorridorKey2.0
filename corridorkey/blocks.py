@@ -23,6 +23,8 @@ every block is near-identity at t=0 and grows responsibility with training.
 """
 
 import math
+import threading
+from collections import OrderedDict
 from functools import lru_cache
 from typing import Optional, Tuple
 
@@ -870,6 +872,39 @@ def _shifted_region_groups_3d_cached(
     )
 
 
+# Shifted-window index tensors kept on the device across calls. Without the
+# cache every call uploads them from Python tuples, and each upload waits for
+# the GPU to finish its queued work. Same indices, same results. Bounded LRU so
+# a long-running worker that sees many resolutions cannot grow without limit.
+_REGION_INDEX_CACHE_MAX = 64
+_REGION_INDEX_CACHE: OrderedDict | None = OrderedDict()
+_REGION_INDEX_LOCK = threading.Lock()
+
+
+def set_region_index_cache(enabled: bool, max_entries: int | None = None) -> None:
+    """Enable (default) or disable the device index cache; clears it either way."""
+    global _REGION_INDEX_CACHE, _REGION_INDEX_CACHE_MAX
+    with _REGION_INDEX_LOCK:
+        if max_entries is not None:
+            _REGION_INDEX_CACHE_MAX = max(1, int(max_entries))
+        _REGION_INDEX_CACHE = OrderedDict() if enabled else None
+
+
+def _region_cache_get(cache: OrderedDict, key, build):
+    with _REGION_INDEX_LOCK:
+        hit = cache.get(key)
+        if hit is not None:
+            cache.move_to_end(key)
+            return hit
+    value = build()
+    with _REGION_INDEX_LOCK:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > _REGION_INDEX_CACHE_MAX:
+            cache.popitem(last=False)
+    return value
+
+
 def _sdpa_with_region_groups(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -886,14 +921,27 @@ def _sdpa_with_region_groups(
             f"cached window count {num_windows} does not divide attention "
             f"window batch {q.shape[0]}")
     batch_windows = q.shape[0] // num_windows
+    cache = _REGION_INDEX_CACHE
+
+    def _index(values: tuple[int, ...]) -> torch.Tensor:
+        if cache is None:
+            return torch.tensor(values, device=q.device, dtype=torch.long)
+        return _region_cache_get(
+            cache, ("idx", values, q.device),
+            lambda: torch.tensor(values, device=q.device, dtype=torch.long))
 
     def _batched_windows(base: tuple[int, ...]) -> torch.Tensor:
-        idx = torch.tensor(base, device=q.device, dtype=torch.long)
-        if batch_windows == 1 or idx.numel() == 0:
-            return idx
-        offsets = torch.arange(
-            batch_windows, device=q.device, dtype=torch.long) * num_windows
-        return (idx.unsqueeze(0) + offsets.unsqueeze(1)).reshape(-1)
+        def build():
+            idx = _index(base)
+            if batch_windows == 1 or idx.numel() == 0:
+                return idx
+            offsets = torch.arange(
+                batch_windows, device=q.device, dtype=torch.long) * num_windows
+            return (idx.unsqueeze(0) + offsets.unsqueeze(1)).reshape(-1)
+        if cache is None:
+            return build()
+        return _region_cache_get(
+            cache, ("win", base, batch_windows, num_windows, q.device), build)
 
     out = torch.zeros_like(q)
     if full_idx:
@@ -915,7 +963,7 @@ def _sdpa_with_region_groups(
     out_nlhd = out.permute(0, 2, 1, 3)
     for token_tuple, win_tuple in groups:
         win_idx = _batched_windows(win_tuple)
-        token_idx = torch.tensor(token_tuple, device=q.device, dtype=torch.long)
+        token_idx = _index(token_tuple)
         attn = F.scaled_dot_product_attention(
             q.index_select(0, win_idx).index_select(2, token_idx),
             k.index_select(0, win_idx).index_select(2, token_idx),

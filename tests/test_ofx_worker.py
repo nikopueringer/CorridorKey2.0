@@ -13,9 +13,9 @@ import time
 import numpy as np
 import pytest
 
-from ofx.protocol import (LINEAR, REQUEST, REQUEST_MAGIC, RESPONSE, RESPONSE_MAGIC,
-                          receive)
-from ofx.worker import serve
+from ofx.protocol import (LINEAR, REQUEST_MAGIC_V1, REQUEST_MAGIC_V2, REQUEST_V1, REQUEST_V2,
+                          RESPONSE, RESPONSE_MAGIC, receive)
+from ofx.worker import FrameKeyer, sanitize, serve
 
 
 class FakeEngine:
@@ -26,10 +26,12 @@ class FakeEngine:
         self.release = Path(release)
         self.started = Path(started)
 
-    def key(self, pixels, linear: bool, despill: float, cancelled=lambda: False):
+    def key(self, pixels, linear: bool, despill: float, cancelled=lambda: False, *,
+            model_scale=1.0, low_memory=False, color="auto", method="average"):
         marker = int(pixels[0, 0, 0])
         with self.calls.open("a") as stream:
-            stream.write(f"{marker},{int(linear)},{despill}\n")
+            stream.write(f"{marker},{int(linear)},{despill},{model_scale},{int(low_memory)},"
+                         f"{color},{method}\n")
             stream.flush()
             os.fsync(stream.fileno())
         if marker == 1:
@@ -87,11 +89,16 @@ def connect(path):
     return sock
 
 
-def send_request(sock, marker=2, *, header=None, linear=True):
+def send_request(sock, marker=2, *, header=None, linear=True, v1=False, **fields):
     pixels = np.full((1, 1, 4), marker, dtype="<f4")
-    if header is None:
-        header = REQUEST.pack(REQUEST_MAGIC, 1, 1, 4, LINEAR if linear else 0,
-                              0.25, pixels.nbytes)
+    if header is None and v1:
+        header = REQUEST_V1.pack(REQUEST_MAGIC_V1, 1, 1, 4, LINEAR if linear else 0,
+                                 0.25, pixels.nbytes)
+    elif header is None:
+        flags = (LINEAR if linear else 0) | fields.pop("extra_flags", 0)
+        header = REQUEST_V2.pack(REQUEST_MAGIC_V2, 1, 1, 4, flags, 0.25, pixels.nbytes,
+                                 fields.pop("scale", 1.0), fields.pop("color", 0),
+                                 fields.pop("method", 0))
     sock.sendall(header + pixels.tobytes())
     return pixels
 
@@ -136,14 +143,14 @@ def test_complete_queued_request_is_discarded_after_client_closes(worker):
     sentinel.close()
     assert status == 0
     np.testing.assert_array_equal(result, sentinel_pixels)
-    assert calls.read_text().splitlines() == ["1,1,0.25", "3,1,0.25"]
+    assert calls.read_text().splitlines() == ["1,1,0.25,1.0,0,auto,average", "3,1,0.25,1.0,0,auto,average"]
     assert proc.is_alive()
 
 
 def test_bad_request_does_not_stop_server_and_valid_request_succeeds(worker):
     path, calls, release, started, proc = worker
     bad = connect(path)
-    invalid = REQUEST.pack(REQUEST_MAGIC, 1, 1, 4, 2, 0.25, 16)
+    invalid = REQUEST_V2.pack(REQUEST_MAGIC_V2, 1, 1, 4, 4, 0.25, 16, 1.0, 0, 0)
     bad.sendall(invalid)
     status, message = get_response(bad)
     bad.close()
@@ -156,7 +163,7 @@ def test_bad_request_does_not_stop_server_and_valid_request_succeeds(worker):
     valid.close()
     assert status == 0
     np.testing.assert_array_equal(result, pixels)
-    assert calls.read_text().splitlines() == ["7,0,0.25"]
+    assert calls.read_text().splitlines() == ["7,0,0.25,1.0,0,auto,average"]
     assert proc.is_alive()
 
 
@@ -182,5 +189,165 @@ def test_second_worker_cannot_unlink_or_disrupt_first(worker):
     valid.close()
     assert status == 0
     np.testing.assert_array_equal(result, pixels)
-    assert calls.read_text().splitlines() == ["9,1,0.25"]
+    assert calls.read_text().splitlines() == ["9,1,0.25,1.0,0,auto,average"]
     assert proc.is_alive()
+
+
+def test_v1_and_v2_requests_reach_engine_with_expected_options(worker):
+    path, calls, release, started, proc = worker
+    for kwargs in ({"v1": True},
+                   {"extra_flags": 2, "scale": 0.5, "color": 2, "method": 1}):
+        sock = connect(path)
+        pixels = send_request(sock, 5, **kwargs)
+        status, result = get_response(sock)
+        sock.close()
+        assert status == 0
+        np.testing.assert_array_equal(result, pixels)
+    assert calls.read_text().splitlines() == ["5,1,0.25,1.0,1,green,average",
+                                              "5,1,0.25,0.5,1,blue,max"]
+    bad = connect(path)
+    send_request(bad, 5, scale=0.1)
+    status, message = get_response(bad)
+    bad.close()
+    assert status == 1 and "resolution" in message
+    assert proc.is_alive()
+
+
+class CountingKeyer(FrameKeyer):
+    """Fake model: counts inference calls; fg = 1.2 * (0.2, 0.8, 0.1), alpha 0.6."""
+
+    def __init__(self):
+        super().__init__()
+        self.inferences = 0
+
+    def _infer(self, pixels, linear, model_scale, low_memory, cancelled):
+        self.inferences += 1
+        out = np.empty(pixels.shape, dtype="<f4")
+        out[:, :, :3] = np.array([0.2, 0.8, 0.1], dtype="<f4")
+        out[:, :, 3] = 0.6
+        return out
+
+
+def make_pixels(seed=0, blue_screen=False):
+    rng = np.random.default_rng(seed)
+    pixels = rng.random((6, 8, 4), dtype=np.float32)
+    pixels[:, :, 3] = 0.5
+    if blue_screen:
+        pixels[:, :, 2] += 2.0
+    return pixels
+
+
+def test_despill_changes_do_not_rerun_inference():
+    keyer = CountingKeyer()
+    pixels = make_pixels()
+    first = keyer.key(pixels, True, 0.5, color="green", method="average")
+    assert keyer.inferences == 1
+    for despill, color, method in [(0.9, "green", "average"), (0.5, "blue", "average"),
+                                   (0.5, "green", "max"), (0.5, "green", "min"),
+                                   (0.0, "auto", "average"), (1.0, "auto", "min")]:
+        keyer.key(pixels, True, despill, color=color, method=method)
+    assert keyer.inferences == 1
+    again = keyer.key(pixels, True, 0.5, color="green", method="average")
+    np.testing.assert_array_equal(first, again)
+    strong = keyer.key(pixels, True, 1.0, color="green", method="min")
+    assert strong[0, 0, 1] < first[0, 0, 1]  # more spill removed
+    assert keyer.key(pixels, True, 0.0)[0, 0, 1] == pytest.approx(0.8)
+
+
+def test_scale_linear_memory_and_pixels_rerun_inference():
+    keyer = CountingKeyer()
+    pixels = make_pixels()
+    keyer.key(pixels, True, 0.5)
+    for kwargs in ({"linear": False}, {"model_scale": 0.5}, {"low_memory": True}):
+        before = keyer.inferences
+        args = {"linear": True, **kwargs}
+        keyer.key(pixels, args.pop("linear"), 0.5, **args)
+        assert keyer.inferences == before + 1
+    before = keyer.inferences
+    changed = pixels.copy()
+    changed[0, 0, 0] += 0.01
+    keyer.key(changed, True, 0.5)
+    assert keyer.inferences == before + 1
+
+
+def test_cache_is_a_two_entry_lru():
+    keyer = CountingKeyer()
+    a, b, c = make_pixels(1), make_pixels(2), make_pixels(3)
+    for p in (a, b):
+        keyer.key(p, True, 0.5)
+    assert keyer.inferences == 2
+    keyer.key(a, True, 0.5)          # refresh a; b is now oldest
+    keyer.key(c, True, 0.5)          # evicts b
+    assert keyer.inferences == 3
+    keyer.key(a, True, 0.5)
+    assert keyer.inferences == 3
+    keyer.key(b, True, 0.5)
+    assert keyer.inferences == 4
+
+
+def test_default_despill_matches_runtime_average_green():
+    import torch
+    from corridorkey.runtime import _despill_average_torch
+    keyer = CountingKeyer()
+    pixels = make_pixels()
+    result = keyer.key(pixels, True, 0.37, color="green", method="average")
+    fg = torch.from_numpy(np.broadcast_to(np.array([0.2, 0.8, 0.1], dtype="float32"),
+                                          (1, 6, 8, 3)).copy()).permute(0, 3, 1, 2)
+    expected = _despill_average_torch(fg, strength=0.37)[0].permute(1, 2, 0).numpy()
+    np.testing.assert_allclose(result[:, :, :3], expected, rtol=1e-6, atol=1e-7)
+    np.testing.assert_allclose(result[:, :, 3], 0.6 * 0.5, rtol=1e-6)
+
+
+def test_auto_colour_uses_input_and_srgb_conversion_follows_despill():
+    from corridorkey import color_utils
+    keyer = CountingKeyer()
+    green_plate = make_pixels()
+    green_plate[:, :, 1] += 2.0
+    blue_plate = make_pixels(blue_screen=True)
+    linear = keyer.key(green_plate, True, 1.0, color="auto")
+    forced = keyer.key(green_plate, True, 1.0, color="green")
+    np.testing.assert_array_equal(linear, forced)
+    blue_auto = keyer.key(blue_plate, True, 1.0, color="auto")
+    blue_forced = keyer.key(blue_plate, True, 1.0, color="blue")
+    np.testing.assert_array_equal(blue_auto, blue_forced)
+    assert not np.array_equal(blue_auto[:, :, :3], keyer.key(blue_plate, True, 1.0, color="green")[:, :, :3])
+    srgb = keyer.key(green_plate, False, 1.0, color="green")
+    np.testing.assert_allclose(srgb[:, :, :3], color_utils.linear_to_srgb(linear[:, :, :3]), rtol=1e-6)
+
+
+def test_non_finite_input_is_sanitized_not_rejected():
+    seen = []
+
+    class Spy(CountingKeyer):
+        def _infer(self, pixels, *args):
+            seen.append(np.array(pixels))
+            return super()._infer(pixels, *args)
+
+    pixels = make_pixels()
+    pixels[0, 0] = [np.nan, np.inf, -np.inf, 0.5]
+    result = Spy().key(pixels, True, 0.5)
+    assert np.isfinite(result).all()
+    np.testing.assert_array_equal(seen[0][0, 0], [0.0, 65504.0, -65504.0, 0.5])
+    assert sanitize(np.array([1.0], dtype="f4")).tolist() == [1.0]
+
+
+def test_non_finite_engine_output_is_still_an_error():
+    class Bad(CountingKeyer):
+        def _infer(self, pixels, *args):
+            out = super()._infer(pixels, *args)
+            out[0, 0, 0] = np.nan
+            return out
+
+    with pytest.raises(RuntimeError, match="non-finite"):
+        Bad().key(make_pixels(), True, 0.5)
+
+
+def test_scratch_override(tmp_path, monkeypatch):
+    from ofx.worker import scratch_parent
+    monkeypatch.delenv("CORRIDORKEY_OFX_SCRATCH", raising=False)
+    assert scratch_parent() is None
+    monkeypatch.setenv("CORRIDORKEY_OFX_SCRATCH", str(tmp_path))
+    assert scratch_parent() == str(tmp_path)
+    monkeypatch.setenv("CORRIDORKEY_OFX_SCRATCH", str(tmp_path / "missing"))
+    with pytest.raises(RuntimeError):
+        scratch_parent()

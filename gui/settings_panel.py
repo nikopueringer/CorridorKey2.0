@@ -1,7 +1,15 @@
-"""Job settings shared by every clip in a run, remembered between sessions."""
+"""Render settings for the selected clip(s), or the defaults for new clips.
+
+Every clip owns its settings (Clip.settings). The panel shows the first selected
+clip's values and applies an edit to all selected clips that are not running; with
+nothing selected it edits the defaults, which are remembered between sessions.
+Scratch and output folders are app-level and always edit the defaults.
+"""
 from __future__ import annotations
 
 import json
+from dataclasses import replace
+from typing import Callable
 
 from PySide6.QtCore import QSettings, Qt, Signal
 from PySide6.QtWidgets import (
@@ -11,13 +19,18 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
-from .command import ALL_OUTPUTS, DEFAULT_TEMP_DIR, JobSettings
+from .clips import RUNNING, Clip
+from .command import (
+    ALL_OUTPUTS, DEFAULT_TEMP_DIR, GLOBAL_FIELDS, MODEL_SCALE_PRESETS, JobSettings,
+    resolve_settings,
+)
 from .widgets import PathEdit, Section, SliderSpin, combo, select
 from corridorkey.display_mapping import PRESET_OPTIONS
 
@@ -36,20 +49,35 @@ SETTINGS_KEY = "job"
 
 class SettingsPanel(QScrollArea):
     changed = Signal()
+    copy_to_all_requested = Signal()
+    reset_requested = Signal()
+    make_default_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._loading = False
+        self._defaults = JobSettings()
+        self._targets: list[Clip] = []
+        self._shown = JobSettings()
+        # edit_handler(clips, control, text, mutate): lets the window record an undo
+        # step around mutate(). Without one, edits apply immediately.
+        self.edit_handler: Callable | None = None
         self._sequence_source: bool | None = None
         self._camera_profile_selected = False
         body = QWidget()
         column = QVBoxLayout(body)
         column.setContentsMargins(0, 0, 6, 0)
         column.setSpacing(0)
+        column.addWidget(self._target_bar())
+        self._sections = QWidget()
+        inner = QVBoxLayout(self._sections)
+        inner.setContentsMargins(0, 0, 0, 0)
+        inner.setSpacing(0)
+        column.addWidget(self._sections)
         for section in (self._outputs_group(), self._preview_group(), self._hints_group(), self._memory_group(),
                         self._frames_group(), self._color_group(), self._range_group(),
                         self._folder_group()):
-            column.addWidget(section)
+            inner.addWidget(section)
         column.addStretch(1)
         self.setWidget(body)
         self.setWidgetResizable(True)
@@ -60,6 +88,32 @@ class SettingsPanel(QScrollArea):
         except (TypeError, ValueError):
             saved = {}
         self.load(JobSettings.from_dict(saved if isinstance(saved, dict) else {}))
+
+    def _target_bar(self) -> QWidget:
+        bar = QWidget()
+        column = QVBoxLayout(bar)
+        column.setContentsMargins(0, 4, 0, 10)
+        column.setSpacing(6)
+        self.target_label = QLabel("Defaults for new clips")
+        self.target_label.setObjectName("subtle")
+        self.target_label.setWordWrap(True)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.copy_all_button = QPushButton("Copy to all clips")
+        self.copy_all_button.setToolTip("Give every clip that is not running these settings.")
+        self.make_default_button = QPushButton("Set as defaults")
+        self.make_default_button.setToolTip("Use these settings for clips added from now on.")
+        self.reset_button = QPushButton("Reset")
+        self.reset_button.setToolTip("Selected clips: go back to the defaults for new clips.\n"
+                                     "Nothing selected: restore the factory defaults.")
+        self.copy_all_button.clicked.connect(self.copy_to_all_requested)
+        self.make_default_button.clicked.connect(self.make_default_requested)
+        self.reset_button.clicked.connect(self.reset_requested)
+        for button in (self.copy_all_button, self.make_default_button, self.reset_button):
+            row.addWidget(button)
+        column.addWidget(self.target_label)
+        column.addLayout(row)
+        return bar
 
     def _outputs_group(self) -> Section:
         box = Section("Outputs")
@@ -85,14 +139,27 @@ class SettingsPanel(QScrollArea):
         self.cutout_colour = combo([("sRGB", "srgb"), ("Linear", "linear")])
         self.cutout_colour.setToolTip("Encoding shared by working-RGB Foreground and Cutout videos. Alpha stays straight and linear. "
                                       "Camera/source RGB uses its own colour encoding.")
+        self.cutout_alpha = combo([("Straight", "straight"), ("Premultiplied", "premultiplied")])
+        self.cutout_alpha.setToolTip("Straight: cutout RGB is the full foreground colour and alpha is separate.\n"
+                                     "Premultiplied: cutout RGB is multiplied by alpha, as some compositors expect.")
         self.despill = SliderSpin()
         self.despill.setToolTip("0 = no despill, 1 = full. Applies equally to Foreground, Cutout and Checker in processed modes.")
         form.addRow("Result format", self.format)
         form.addRow("Checker preview", self.preview_format)
         form.addRow("EXR type", self.exr_dtype)
         form.addRow("Video RGB encoding", self.cutout_colour)
+        form.addRow("Cutout alpha", self.cutout_alpha)
         form.addRow("Despill", self.despill)
-        for widget in (self.format, self.preview_format, self.exr_dtype, self.cutout_colour):
+        self.despill_color = combo([("Auto", "auto"), ("Green", "green"), ("Blue", "blue")])
+        self.despill_color.setToolTip("Which spill colour to remove. Auto picks green or blue from the clip.")
+        self.despill_method = combo([("Average", "average"), ("Max · gentle", "max"),
+                                     ("Min · strong", "min")])
+        self.despill_method.setToolTip("How the spill limit is computed from the other two channels.\n"
+                                       "Average is the default; Max removes less, Min removes more.")
+        form.addRow("Despill colour", self.despill_color)
+        form.addRow("Despill method", self.despill_method)
+        for widget in (self.format, self.preview_format, self.exr_dtype, self.cutout_colour,
+                       self.cutout_alpha, self.despill_color, self.despill_method):
             widget.currentIndexChanged.connect(self._on_change)
         self.despill.valueChanged.connect(self._on_change)
         return box
@@ -135,11 +202,16 @@ class SettingsPanel(QScrollArea):
         pair.addWidget(self.stride)
         self.temp_dir = PathEdit("Scratch folder", placeholder=DEFAULT_TEMP_DIR)
         self.temp_dir.setToolTip("Where feature caches go while a clip runs.")
+        self.model_scale = combo([(label, value) for value, label in MODEL_SCALE_PRESETS])
+        self.model_scale.setToolTip("Lower values run the model at a reduced size and upscale the "
+                                    "matte and foreground: much faster, with less fine detail.")
+        form.addRow("Internal resolution", self.model_scale)
         form.addRow("Mode", self.vram_mode)
         form.addRow(self.low_vram)
         form.addRow("Window", self.window)
         form.addRow("Chunk / stride", pair)
         form.addRow("Scratch", self.temp_dir)
+        self.model_scale.currentIndexChanged.connect(self._on_change)
         self.vram_mode.currentIndexChanged.connect(self._on_change)
         self.low_vram.toggled.connect(self._on_change)
         self.window.currentIndexChanged.connect(self._on_window_preset)
@@ -252,6 +324,10 @@ class SettingsPanel(QScrollArea):
             display_mapping=self.display_mapping.currentData(),
             mapping_output=self.mapping_output.currentData(),
             despill_strength=round(self.despill.value(), 3),
+            despill_color=self.despill_color.currentData(),
+            despill_method=self.despill_method.currentData(),
+            cutout_premultiplied=self.cutout_alpha.currentData() == "premultiplied",
+            model_scale=float(self.model_scale.currentData()),
             hint_quality=round(self.hint_quality.value(), 3),
             carry_hint=self.carry.isChecked(),
             carry_hint_quality=round(self.carry_quality.value(), 3),
@@ -267,7 +343,61 @@ class SettingsPanel(QScrollArea):
             output_parent=self.out_parent.text() if custom_folder else "",
         )
 
+    # --- targets and defaults -------------------------------------------------
+
+    def defaults(self) -> JobSettings:
+        """The settings new clips start with (a copy)."""
+        return self._defaults.copy()
+
+    def set_defaults(self, defaults: JobSettings, persist: bool = True) -> None:
+        self._defaults = defaults.copy()
+        if persist:
+            self._persist()
+
+    def targets(self) -> list[Clip]:
+        return list(self._targets)
+
+    def editable_targets(self) -> list[Clip]:
+        return [clip for clip in self._targets if clip.status != RUNNING]
+
+    def set_targets(self, clips: list[Clip], force: bool = False) -> None:
+        """Point the panel at the selected clips (none = the defaults). The widgets
+        are reloaded only when the selection changes or ``force`` is set, so an edit
+        in progress is not disturbed by the refresh it triggers."""
+        clips = list(clips)
+        changed = clips != self._targets or force
+        self._targets = clips
+        if changed:
+            first = clips[0] if clips else None
+            self._load_widgets(resolve_settings(first.settings if first else None, self._defaults))
+        editable = self.editable_targets()
+        frozen = bool(clips) and not editable
+        self._sections.setEnabled(not frozen)
+        self.copy_all_button.setEnabled(not frozen)
+        self.reset_button.setEnabled(not frozen)
+        self.make_default_button.setEnabled(not frozen)
+        if not clips:
+            text = "Defaults for new clips"
+        elif frozen:
+            text = (f"{clips[0].name} is running; its settings are locked." if len(clips) == 1
+                    else f"{len(clips)} clips are running; their settings are locked.")
+        elif len(clips) == 1:
+            text = f"Editing {clips[0].name}"
+        else:
+            text = f"Editing {len(clips)} clips"
+            if len(editable) != len(clips):
+                text += f" ({len(clips) - len(editable)} running, locked)"
+        self.target_label.setText(text)
+        self.target_label.setToolTip(text)
+
     def load(self, s: JobSettings) -> None:
+        """Make ``s`` the defaults and show them (nothing selected)."""
+        self._defaults = s.copy()
+        self._targets = []
+        self._load_widgets(s)
+        self.set_targets([])
+
+    def _load_widgets(self, s: JobSettings) -> None:
         self._loading = True
         for key, check in self.outputs.items():
             check.setChecked(key in s.outputs)
@@ -277,6 +407,10 @@ class SettingsPanel(QScrollArea):
         select(self.preview_format, s.preview_format)
         select(self.exr_dtype, s.exr_dtype)
         select(self.cutout_colour, "linear" if s.cutout_linear else "srgb")
+        select(self.cutout_alpha, "premultiplied" if s.cutout_premultiplied else "straight")
+        select(self.despill_color, s.despill_color)
+        select(self.despill_method, s.despill_method)
+        self._select_model_scale(s.model_scale)
         select(self.color_output, s.color_output)
         select(self.input_range, s.input_range)
         select(self.display_mapping, s.display_mapping)
@@ -302,6 +436,19 @@ class SettingsPanel(QScrollArea):
         self.out_parent.setText(s.output_parent)
         self._loading = False
         self._sync_enabled()
+        self._shown = self.settings()
+
+    def _select_model_scale(self, value: float) -> None:
+        box = self.model_scale
+        presets = len(MODEL_SCALE_PRESETS)
+        while box.count() > presets:  # drop a previous custom entry
+            box.removeItem(box.count() - 1)
+        for index in range(presets):
+            if abs(float(box.itemData(index)) - value) < 1e-3:
+                box.setCurrentIndex(index)
+                return
+        box.addItem(f"Custom · {value:g}", value)
+        box.setCurrentIndex(box.count() - 1)
 
     def set_sequence_source(self, is_sequence: bool | None) -> None:
         """Enable sequence timing only while an image folder is selected."""
@@ -315,12 +462,47 @@ class SettingsPanel(QScrollArea):
         # for other camera clips, including when a saved queue has no selection.
         self._sync_enabled()
 
+    def _persist(self) -> None:
+        QSettings().setValue(SETTINGS_KEY, json.dumps(self._defaults.to_dict()))
+
     def _on_change(self) -> None:
         if self._loading:
             return
         self._sync_enabled()
-        QSettings().setValue(SETTINGS_KEY, json.dumps(self.settings().to_dict()))
+        new = self.settings().to_dict()
+        old = self._shown.to_dict()
+        changes = {key: value for key, value in new.items() if value != old[key]}
+        if not changes:
+            return
+        self._shown = JobSettings.from_dict(new)
+        control = "settings:" + ",".join(sorted(changes))
+        if self.edit_handler is not None:
+            self.edit_handler(self.editable_targets(), control, "Change settings",
+                              lambda: self.apply_changes(changes))
+        else:
+            self.apply_changes(changes)
         self.changed.emit()
+
+    def apply_changes(self, changes: dict) -> None:
+        """Apply the edited fields to the editable targets (or the defaults), leaving
+        every other field of every clip alone. App-level fields always go to the defaults."""
+        defaults_changed = False
+        shared = {key: value for key, value in changes.items() if key in GLOBAL_FIELDS}
+        own = {key: value for key, value in changes.items() if key not in GLOBAL_FIELDS}
+        if shared:
+            self._defaults = replace(self._defaults, outputs=list(self._defaults.outputs), **shared)
+            defaults_changed = True
+        if self._targets:
+            for clip in self.editable_targets():
+                base = resolve_settings(clip.settings, self._defaults)
+                clip.settings = replace(base, outputs=list(base.outputs), **{
+                    key: (list(value) if isinstance(value, list) else value) for key, value in own.items()})
+        elif own:
+            self._defaults = replace(self._defaults, outputs=list(self._defaults.outputs), **{
+                key: (list(value) if isinstance(value, list) else value) for key, value in own.items()})
+            defaults_changed = True
+        if defaults_changed:
+            self._persist()
 
     def _on_output_toggled(self, checked: bool) -> None:
         # At least one output stays on; infer.py has nothing to write otherwise.
@@ -379,8 +561,12 @@ class SettingsPanel(QScrollArea):
                                   if self.color_output.currentData() == "source_rgb" else "EXR precision.")
         self.cutout_colour.setEnabled(bool(outputs & {"fg", "cutout"}) and not exr and
                                       policy == "processed_working")
-        self.despill.setEnabled(bool(outputs & {"fg", "cutout", "checker"}) and
-                                self.color_output.currentData() != "source_rgb")
+        despill_on = (bool(outputs & {"fg", "cutout", "checker"}) and
+                      self.color_output.currentData() != "source_rgb")
+        self.despill.setEnabled(despill_on)
+        self.despill_color.setEnabled(despill_on)
+        self.despill_method.setEnabled(despill_on)
+        self.cutout_alpha.setEnabled("cutout" in outputs)
         self.color_output.setEnabled(True)
         self.input_range.setEnabled(self._camera_profile_selected and
                                     getattr(self, "_camera_profile_video_selected", True))

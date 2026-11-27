@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Callable
 
 from PySide6.QtCore import Signal
 from PySide6.QtGui import QFont
-from PySide6.QtWidgets import QLabel
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSpinBox, QWidget
 
 from .clips import HINT_FIRST_FRAME, HINT_NONE, HINT_VIDEO, RUNNING, Clip
 from .theme import font
@@ -20,6 +21,11 @@ class ClipBox(Section):
 
     def __init__(self, parent=None):
         super().__init__("Clip", parent=parent)
+        # Set by the window: returns the viewer's current 0-based frame index, or None.
+        self.current_frame_provider: Callable[[], int | None] | None = None
+        # edit_handler(clips, control, text, mutate): lets the window record an undo
+        # step around mutate(). Without one, edits apply immediately.
+        self.edit_handler: Callable | None = None
         self._clip: Clip | None = None
         self._clips: list[Clip] = []
         self._loading = False
@@ -43,20 +49,48 @@ class ClipBox(Section):
                                   for profile_id, profile in PROFILES.items()])
         self.input_color.setToolTip("Select the camera log/gamut recorded by this clip. "
                                     "Choose Legacy for standard display video or linear frame sequences.")
+        self.in_spin = QSpinBox()
+        self.out_spin = QSpinBox()
+        for spin, special, tip in ((self.in_spin, "Start", "First frame to render (1-based, as the viewer counts)."),
+                                   (self.out_spin, "End", "Last frame to render, inclusive (1-based).")):
+            spin.setRange(0, 10_000_000)
+            spin.setSpecialValueText(special)
+            spin.setToolTip(tip + "\nOverrides the global Frame range for this clip.")
+        self.set_in_button = QPushButton("Set In")
+        self.set_in_button.setToolTip("Use the viewer's current frame as the first frame.")
+        self.set_out_button = QPushButton("Set Out")
+        self.set_out_button.setToolTip("Use the viewer's current frame as the last frame.")
+        frames = QWidget()
+        row = QHBoxLayout(frames)
+        row.setContentsMargins(0, 0, 0, 0)
+        for widget in (self.in_spin, self.set_in_button, self.out_spin, self.set_out_button):
+            row.addWidget(widget)
         self.form.addRow(self.name)
         self.form.addRow(self.where)
         self.form.addRow("Camera input", self.input_color)
         self.form.addRow("Alpha hint", self.kind)
         self.form.addRow(self.path)
+        self.form.addRow("Frames", frames)
+        self.estimate = QLabel()
+        self.estimate.setObjectName("subtle")
+        self.estimate.setWordWrap(True)
+        self.estimate.setToolTip("Rough pre-render estimate from the clip size, frame range, "
+                                 "internal resolution and output format. Auto memory may pick "
+                                 "a smaller window; disk use depends on content.")
+        self.form.addRow("Estimate", self.estimate)
         self.kind.currentIndexChanged.connect(self._on_edit)
         self.path.changed.connect(self._on_edit)
         self.input_color.currentIndexChanged.connect(self._on_color_edit)
+        self.in_spin.valueChanged.connect(lambda _v: self._on_frames_edit("in"))
+        self.out_spin.valueChanged.connect(lambda _v: self._on_frames_edit("out"))
+        self.set_in_button.clicked.connect(lambda: self._set_from_viewer(self.in_spin))
+        self.set_out_button.clicked.connect(lambda: self._set_from_viewer(self.out_spin))
         self.set_clips([])
 
     def set_clips(self, clips: list[Clip]) -> None:
         self._clips = [clip for clip in clips if clip.status != RUNNING]
         self._clip = self._clips[0] if len(self._clips) == 1 else None
-        for widget in (self.kind, self.path, self.input_color):
+        for widget in (self.kind, self.path, self.input_color, self.in_spin, self.out_spin):
             widget.blockSignals(True)
         self._loading = True
         if self._clip is None:
@@ -65,6 +99,8 @@ class ClipBox(Section):
                                else "Drop videos or frame folders anywhere in the window.")
             select(self.kind, HINT_NONE)
             self.path.setText("")
+            self.in_spin.setValue(0)
+            self.out_spin.setValue(0)
             selected_profiles = {clip.input_color_space for clip in self._clips}
             if len(selected_profiles) == 1:
                 select(self.input_color, next(iter(selected_profiles)))
@@ -78,33 +114,83 @@ class ClipBox(Section):
             select(self.kind, clip.hint_kind)
             self.path.setText(str(clip.hint_path) if clip.hint_path else "")
             select(self.input_color, clip.input_color_space)
+            self.in_spin.setValue(0 if clip.in_frame is None else clip.in_frame + 1)
+            self.out_spin.setValue(0 if clip.out_frame is None else clip.out_frame + 1)
         self._loading = False
-        for widget in (self.kind, self.path, self.input_color):
+        for widget in (self.kind, self.path, self.input_color, self.in_spin, self.out_spin):
             widget.blockSignals(False)
         self.refresh()
+
+    def set_estimate(self, text: str) -> None:
+        self.estimate.setText(text)
+        self.estimate.setVisible(bool(text))
 
     def refresh(self) -> None:
         editable = self._clip is not None and self._clip.status != RUNNING
         self.kind.setEnabled(editable)
         self.path.setEnabled(editable and self.kind.currentData() != HINT_NONE)
         self.input_color.setEnabled(bool(self._clips))
+        for widget in (self.in_spin, self.out_spin, self.set_in_button, self.set_out_button):
+            widget.setEnabled(editable)
+
+    def _apply(self, clips: list[Clip], control: str, text: str, mutate: Callable[[], None]) -> None:
+        if self.edit_handler is not None:
+            self.edit_handler(clips, control, text, mutate)
+        else:
+            mutate()
+        self.refresh()
+        if clips:
+            self.edited.emit(clips[0])
 
     def _on_edit(self) -> None:
-        if self._clip is None:
+        clip = self._clip
+        if clip is None:
             return
-        self._clip.hint_kind = self.kind.currentData()
+        kind = self.kind.currentData()
         text = self.path.text()
-        self._clip.hint_path = Path(text) if text and self._clip.hint_kind != HINT_NONE else None
-        self.refresh()
-        self.edited.emit(self._clip)
+
+        def mutate() -> None:
+            clip.hint_kind = kind
+            clip.hint_path = Path(text) if text and kind != HINT_NONE else None
+
+        self._apply([clip], "hint", "Change alpha hint", mutate)
 
     def _on_color_edit(self) -> None:
         if self._loading:
             return
         profile_id = self.input_color.currentData()
-        if profile_id is None:
+        if profile_id is None or not self._clips:
             return
-        for clip in self._clips:
-            clip.input_color_space = profile_id
-        if self._clips:
-            self.edited.emit(self._clip or self._clips[0])
+        clips = list(self._clips)
+
+        def mutate() -> None:
+            for clip in clips:
+                clip.input_color_space = profile_id
+
+        self._apply(clips, "camera", "Change camera input", mutate)
+
+    def _on_frames_edit(self, which: str) -> None:
+        clip = self._clip
+        if clip is None or self._loading:
+            return
+        first, last = self.in_spin.value(), self.out_spin.value()
+        if first and last and last < first:
+            # Keep Out at or after In: the edited box wins, the other follows it.
+            follower = self.out_spin if which == "in" else self.in_spin
+            value = first if which == "in" else last
+            follower.blockSignals(True)
+            follower.setValue(value)
+            follower.blockSignals(False)
+            first, last = self.in_spin.value(), self.out_spin.value()
+        in_frame = first - 1 if first else None
+        out_frame = last - 1 if last else None
+
+        def mutate() -> None:
+            clip.in_frame, clip.out_frame = in_frame, out_frame
+
+        self._apply([clip], "frames", "Change frame range", mutate)
+
+    def _set_from_viewer(self, spin: QSpinBox) -> None:
+        index = self.current_frame_provider() if self.current_frame_provider else None
+        if index is not None and self._clip is not None:
+            spin.setValue(int(index) + 1)

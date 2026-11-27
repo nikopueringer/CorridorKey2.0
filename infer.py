@@ -7,6 +7,8 @@ import tempfile
 
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
+# Must be set before torch initialises its allocator (before any CUDA use).
+os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 
 from pathlib import Path
 
@@ -81,9 +83,20 @@ def main():
     ap.add_argument("--num_frames", type=int, default=-1)
     ap.add_argument("--start_mode", choices=("begin", "middle", "random_middle"),
                     default="begin")
+    ap.add_argument("--start_frame", type=int, default=-1,
+                    help="0-based first frame to process. With --num_frames "
+                         "processes [start_frame, start_frame + num_frames); "
+                         "num_frames <= 0 runs to the end. Works for videos "
+                         "and frame folders and overrides --start_mode. A "
+                         "--hint_first_frame matte applies to this first frame; "
+                         "--hint_video is offset by the same amount. Output "
+                         "frames are numbered from 0. Default -1: use --start_mode.")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--model_scale", type=float, default=1.0,
-                    help="Lanczos scale before model inference; 1.0 is native.")
+                    help="Internal resolution: Lanczos scale of the frame before "
+                         "model inference (0.25-1.0, 1.0 is native; 0.667 and "
+                         "0.5 are typical). Outputs are upsampled back to the "
+                         "native size.")
     ap.add_argument("--frame_dir_fps", type=float, default=24.0)
     ap.add_argument("--input_color_space", default="legacy",
                     help="Camera log/gamut profile ID, or legacy (default).")
@@ -106,6 +119,14 @@ def main():
                     help="Export both working Foreground and Cutout video RGB as linear instead of sRGB; alpha stays straight.")
     ap.add_argument("--despill_strength", type=float, default=0.5,
                     help="Despill strength from 0.0 (none) to 1.0 (full). Default: 0.5.")
+    ap.add_argument("--despill_color", choices=("auto", "green", "blue"), default="auto",
+                    help="Screen colour to despill. auto detects it once per clip "
+                         "from the first processed frame. Default: auto.")
+    ap.add_argument("--despill_method", choices=("average", "max", "min"), default="average",
+                    help="Spill limit: average (default), max (gentle) or min (strong).")
+    ap.add_argument("--cutout_premultiplied", action="store_true",
+                    help="Premultiply Cutout RGB by alpha (EXR and ProRes 4444; also "
+                         "applies to source_rgb colour output). Default: straight.")
     ap.add_argument("--linear_brightness", type=float, default=1.0)
     ap.add_argument("--linear_contrast", type=float, default=1.0)
     ap.add_argument("--linear_contrast_pivot", type=float, default=0.18)
@@ -131,6 +152,11 @@ def main():
     ap.add_argument("--ffmpeg_threads", type=int, default=2)
     ap.add_argument("--stage2_batch", type=int, default=1,
                     help="Number of /1 output frames to run/render per stage-2 batch.")
+    ap.add_argument("--exr_workers", type=int, default=None,
+                    help="Threads per EXR output that compress and write frames "
+                         "at once (default min(4, CPU cores)). Each file is "
+                         "still written whole by one thread, so output is "
+                         "identical for any value.")
     ap.add_argument("--low_vram_foundation_chunk", type=int, default=4)
     ap.add_argument("--low_vram_mlp_chunk_tokens", type=int, default=65536)
     ap.add_argument("--low_vram_enc_frame_chunk", type=int, default=1)
@@ -180,6 +206,7 @@ def main():
         model_scale=args.model_scale,
         num_frames=args.num_frames,
         start_mode=args.start_mode,
+        start_frame=args.start_frame,
         seed=args.seed,
         low_vram=args.low_vram,
         low_vram_foundation_chunk=args.low_vram_foundation_chunk,
@@ -189,6 +216,7 @@ def main():
         low_vram_full_attn_query_chunk_tokens=(
             args.low_vram_full_attn_query_chunk_tokens),
         stage2_batch=args.stage2_batch,
+        exr_workers=args.exr_workers,
         outputs=_parse_outputs(args.outputs),
         temp_dir=Path(args.temp_dir),
         linear_brightness=args.linear_brightness,
@@ -203,11 +231,17 @@ def main():
         frame_dir_linear=args.frame_dir_linear,
         cutout_linear=args.cutout_linear,
         despill_strength=args.despill_strength,
+        despill_color=args.despill_color,
+        despill_method=args.despill_method,
+        cutout_premultiplied=args.cutout_premultiplied,
         output_format=args.output_format,
         preview_format=args.preview_format,
         exr_dtype=args.exr_dtype,
     )
-    infer_cfg.validate()
+    try:
+        infer_cfg.validate()
+    except ValueError as exc:
+        ap.error(str(exc))
     model = load_model(paths, device=device)
     run_inference(
         model,

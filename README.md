@@ -441,6 +441,26 @@ python infer.py \
   --despill_strength 0.75
 ```
 
+Use `--despill_color {auto,green,blue}` (default `auto`, detected once per clip
+from the first processed frame) and `--despill_method {average,max,min}`
+(default `average`; `max` is gentler, `min` stronger). The resolved colour and
+method are recorded in the colour manifest under `despill`.
+
+### Premultiplied cutout
+
+Cutout is straight by default. `--cutout_premultiplied` multiplies the Cutout
+RGB by alpha for EXR (scene-linear) and ProRes 4444 (in the encoded sRGB or
+linear video values). It also premultiplies source RGB when
+`--color_output source_rgb` is used. The manifest records
+`alpha_mode: "premultiplied"` or `"straight"` for the cutout.
+
+### Internal resolution
+
+`--model_scale S` (0.25 to 1.0, default 1.0; 0.667 and 0.5 are typical) runs the
+model on a smaller frame for speed and memory. Alpha and foreground are
+upsampled back to the native size; `source_rgb` output keeps native source RGB
+and only upsamples alpha.
+
 ### Video RGB encoding
 
 By default, working Foreground and Cutout video RGB use sRGB encoding.
@@ -667,6 +687,13 @@ python infer.py \
   --num_frames 100 \
   --start_mode middle
 ```
+
+Use `--start_frame N` (0-based) to pick an exact range instead:
+`[N, N + num_frames)`, or to the end when `--num_frames` is not set. It works
+for videos and frame folders and overrides `--start_mode`. A
+`--hint_first_frame` matte applies to the first processed frame and
+`--hint_video` is offset by the same amount. Output frames are numbered from 0;
+the manifest records the source `start_frame`.
 
 `--start_mode` choices:
 

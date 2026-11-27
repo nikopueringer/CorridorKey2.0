@@ -9,6 +9,8 @@ import re
 import shutil
 import subprocess
 import threading
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -43,13 +45,15 @@ class _QueuedWriter:
         self.q = queue.Queue(maxsize=int(maxsize))
         self.err: Exception | None = None
         self._submit_lock = threading.Lock()
+        self._err_lock = threading.Lock()
         self._release_lock = threading.Lock()
         self._closing = False
         self._released = False
 
     def _record_error(self, exc: Exception):
-        if self.err is None:
-            self.err = exc
+        with self._err_lock:
+            if self.err is None:
+                self.err = exc
 
     def _enqueue(self, item, *, internal: bool = False):
         while True:
@@ -259,12 +263,28 @@ def invert_linear_adjust(linear: np.ndarray, meta: dict) -> np.ndarray:
     return (linear / gain - pivot) / contrast + pivot
 
 
+def resolve_frame_range(total: int, start_frame: int, num_frames: int, *,
+                        what: str = "clip") -> tuple[int, int]:
+    """Explicit [start, start+num) range as (start, count); num<=0 runs to the end."""
+    start_frame = int(start_frame)
+    if start_frame < 0:
+        raise ValueError(f"start_frame must be >= 0, got {start_frame}")
+    if total > 0 and start_frame >= total:
+        raise ValueError(
+            f"start_frame {start_frame} is outside the {what} "
+            f"(it has {total} frames, valid range 0-{total - 1})")
+    remaining = total - start_frame
+    count = remaining if num_frames <= 0 else min(int(num_frames), remaining)
+    return start_frame, count
+
+
 def probe_video_meta(video_path: str, *, num_frames: int, shape_quantum: int,
                      native_resolution: bool, start_mode: str, seed: int,
                      model_scale: float, linear_brightness: float,
                      linear_contrast: float,
                      linear_contrast_pivot: float,
-                     decoded_frame_count: int | None = None) -> dict:
+                     decoded_frame_count: int | None = None,
+                     start_frame_override: int = -1) -> dict:
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         raise RuntimeError(f"Could not open video: {video_path}")
@@ -297,18 +317,22 @@ def probe_video_meta(video_path: str, *, num_frames: int, shape_quantum: int,
     else:
         raise ValueError("non-native inference is intentionally not exposed")
 
-    n_to_load = n_total if num_frames <= 0 else min(num_frames, n_total)
     start_frame = 0
-    max_start = max(n_total - n_to_load, 0)
-    if max_start > 0 and num_frames > 0:
-        if start_mode == "middle":
-            start_frame = max_start // 2
-        elif start_mode == "random_middle":
-            lo = max_start // 4
-            hi = (3 * max_start) // 4
-            start_frame = int(np.random.default_rng(int(seed)).integers(lo, hi + 1))
-        elif start_mode != "begin":
-            raise ValueError(f"unknown start mode {start_mode!r}")
+    if start_frame_override >= 0:
+        start_frame, n_to_load = resolve_frame_range(
+            n_total, start_frame_override, num_frames, what="video")
+    else:
+        n_to_load = n_total if num_frames <= 0 else min(num_frames, n_total)
+        max_start = max(n_total - n_to_load, 0)
+        if max_start > 0 and num_frames > 0:
+            if start_mode == "middle":
+                start_frame = max_start // 2
+            elif start_mode == "random_middle":
+                lo = max_start // 4
+                hi = (3 * max_start) // 4
+                start_frame = int(np.random.default_rng(int(seed)).integers(lo, hi + 1))
+            elif start_mode != "begin":
+                raise ValueError(f"unknown start mode {start_mode!r}")
 
     meta = {
         "total_frames": n_total if n_total > 0 else None,
@@ -346,11 +370,17 @@ def _read_frame_dir_views(path: str, *, exr_linear: bool):
 
 def probe_frame_dir_meta(frame_dir: str, *, num_frames: int,
                          shape_quantum: int, fps: float,
-                         exr_linear: bool, model_scale: float) -> dict:
+                         exr_linear: bool, model_scale: float,
+                         start_frame: int = -1) -> dict:
     paths = frame_paths(frame_dir)
     if not paths:
         raise RuntimeError(f"No frames found under {frame_dir}")
-    if num_frames > 0:
+    first_index = 0
+    if start_frame >= 0:
+        first_index, count = resolve_frame_range(
+            len(paths), start_frame, num_frames, what="frame folder")
+        paths = paths[first_index:first_index + count]
+    elif num_frames > 0:
         paths = paths[:num_frames]
     first_display, _ = _read_frame_dir_views(paths[0], exr_linear=exr_linear)
     h_native, w_native = first_display.shape[:2]
@@ -370,7 +400,9 @@ def probe_frame_dir_meta(frame_dir: str, *, num_frames: int,
         "model_scale": float(model_scale),
         "source_hw": (h_native, w_native),
         "shape_hw": (h_out, w_out),
-        "start_frame": 0,
+        # frame_paths is already sliced to the selected range; start_frame is
+        # the absolute index of its first entry (hint folders are offset by it).
+        "start_frame": first_index,
         "num_frames": len(paths),
         "pad": (pad_l, pad_r, pad_t, pad_b),
         "native_resolution": True,
@@ -1041,7 +1073,7 @@ class ExrSequenceWriter(_QueuedWriter):
 
     def __init__(self, dir_path: str, fps: float, size: tuple[int, int], *,
                  channels: int = 3, dtype: str = "half", maxsize: int = 2,
-                 frame_name: str = "frame"):
+                 frame_name: str = "frame", workers: int | None = None):
         if dtype not in ("half", "float"):
             raise ValueError(f"exr dtype must be 'half' or 'float', got {dtype!r}")
         self.dir_path = str(dir_path)
@@ -1059,16 +1091,39 @@ class ExrSequenceWriter(_QueuedWriter):
         os.makedirs(self.dir_path, exist_ok=True)
         self.frame_idx = 0
         self.written_frames = 0
+        if workers is None:
+            workers = min(4, os.cpu_count() or 1)
+        if int(workers) < 1:
+            raise ValueError(f"exr workers must be >= 1, got {workers}")
+        self.workers = int(workers)
+        self._count_lock = threading.Lock()
         self._init_queue(maxsize)
         self.thread = threading.Thread(target=self._worker, daemon=True)
         self.thread.start()
 
+    def _write_frame(self, out_path: str, frame: np.ndarray):
+        try:
+            if not cv2.imwrite(out_path, frame, self.imwrite_params):
+                raise RuntimeError(f"cv2.imwrite failed: {out_path}")
+        except Exception as exc:
+            # Surface the failure to producers without waiting for the worker.
+            self._record_error(exc)
+            raise
+        with self._count_lock:
+            self.written_frames += 1
+
     def _worker(self):
+        # Each file is still written whole by one thread from the same array,
+        # so the output is identical for any worker count.
+        pool = ThreadPoolExecutor(max_workers=self.workers) if self.workers > 1 else None
+        inflight: deque = deque()
         try:
             while True:
                 item = self.q.get()
                 try:
                     if item is None:
+                        while inflight:
+                            inflight.popleft().result()
                         return
                     idx0, arr = item
                     if self.clamp_half:
@@ -1080,14 +1135,24 @@ class ExrSequenceWriter(_QueuedWriter):
                         frame = np.ascontiguousarray(arr[j])
                         if frame.shape[-1] == 1:
                             frame = frame[..., 0]
-                        if not cv2.imwrite(out_path, frame, self.imwrite_params):
-                            raise RuntimeError(f"cv2.imwrite failed: {out_path}")
-                        self.written_frames += 1
+                        if pool is None:
+                            self._write_frame(out_path, frame)
+                            continue
+                        inflight.append(pool.submit(self._write_frame, out_path, frame))
+                        while len(inflight) >= 2 * self.workers:
+                            inflight.popleft().result()
+                        if self.err is not None:
+                            raise self.err
                 finally:
                     self.q.task_done()
         except Exception as exc:
             self._record_error(exc)
         finally:
+            if pool is not None:
+                # In-flight writes finish before the thread ends, so release()
+                # (which joins this thread) never returns while a file is
+                # still being written. Normal exit already awaited them all.
+                pool.shutdown(wait=True, cancel_futures=True)
             self._drain_pending()
 
     def write_many(self, frames: np.ndarray):

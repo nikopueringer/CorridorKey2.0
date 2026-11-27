@@ -299,7 +299,15 @@ def test_main_window_starts_and_applies_frame_folder_camera_profile(qt_app, tmp_
             window.settings.display_mapping.setCurrentIndex(index)
             qt_app.processEvents()
             assert window.viewer._display_mapping == preset
-            assert json.loads(QSettings().value("job"))["display_mapping"] == preset
+            # With a clip selected the edit belongs to that clip, not the defaults.
+            assert clip.settings.display_mapping == preset
+        window.queue.clearSelection()
+        qt_app.processEvents()
+        window.settings.display_mapping.setCurrentIndex(
+            window.settings.display_mapping.findData("opendrt_umbra"))
+        qt_app.processEvents()
+        assert json.loads(QSettings().value("job"))["display_mapping"] == "opendrt_umbra"
+        assert clip.settings.display_mapping == "opendrt_umbra"
         from gui.settings_panel import SettingsPanel
         restored = SettingsPanel()
         assert restored.settings().display_mapping == "opendrt_umbra"

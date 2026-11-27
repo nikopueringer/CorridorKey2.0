@@ -13,8 +13,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set(OFX_BINARY_DIR "${OFX_BUNDLE}/Contents/Linux-x86-64")
   set(OFX_BINARY_NAME "CorridorKeyLinux")
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-  if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
-    message(FATAL_ERROR "The macOS OFX bridge currently targets Apple Silicon (arm64).")
+  # The target architecture, not the host processor: an x86-64 CMake running
+  # under Rosetta reports x86_64 here but still builds arm64 binaries.
+  if(NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
+    message(FATAL_ERROR "The macOS OFX bridge currently targets Apple Silicon (arm64); set CMAKE_OSX_ARCHITECTURES=arm64.")
   endif()
   set(OFX_BUNDLE "CorridorKeyMacOS.ofx.bundle")
   set(OFX_BINARY_DIR "${OFX_BUNDLE}/Contents/MacOS")

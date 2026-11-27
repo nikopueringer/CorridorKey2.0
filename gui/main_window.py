@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 import sys
+import time
+import zlib
 
 from PySide6.QtCore import QSettings, QSignalBlocker, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QDesktopServices, QFont, QIcon, QKeySequence, QShortcut
+from PySide6.QtGui import QDesktopServices, QFont, QIcon, QKeySequence, QShortcut, QUndoCommand, QUndoStack
 from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
@@ -38,6 +41,7 @@ from .clips import (
     find_outputs,
     output_dir_for,
 )
+from .command import JobSettings, resolve_settings
 from .frames import FrameLoader
 from .gpu import GpuMonitor
 from .runner import QueueRunner
@@ -51,6 +55,73 @@ from .viewer import ViewerPanel
 CLIP_FILTER = (f"Clips ({' '.join('*' + ext for ext in sorted(VIDEO_EXTS))});;"
                "All files (*)")
 QUEUE_FILTER = "CorridorKey queue (*.json *.txt);;All files (*)"
+
+
+@dataclass
+class _ClipState:
+    """Everything an undo step may change on one clip."""
+    settings: JobSettings | None
+    hint_kind: str
+    hint_path: Path | None
+    input_color_space: str
+    in_frame: int | None
+    out_frame: int | None
+
+
+def _capture(clip: Clip) -> _ClipState:
+    return _ClipState(clip.settings.copy() if clip.settings is not None else None,
+                      clip.hint_kind, clip.hint_path, clip.input_color_space,
+                      clip.in_frame, clip.out_frame)
+
+
+def _reinstate(clip: Clip, state: _ClipState) -> None:
+    clip.settings = state.settings.copy() if state.settings is not None else None
+    clip.hint_kind, clip.hint_path = state.hint_kind, state.hint_path
+    clip.input_color_space = state.input_color_space
+    clip.in_frame, clip.out_frame = state.in_frame, state.out_frame
+
+
+@dataclass
+class _Snapshot:
+    defaults: JobSettings
+    clips: dict  # Clip -> _ClipState
+
+
+class EditCommand(QUndoCommand):
+    """One undoable edit: before/after snapshots of the defaults and the affected
+    clips. Consecutive edits of the same control on the same clips merge, so a
+    slider drag is one step."""
+    MERGE_WINDOW = 1.5  # seconds
+
+    def __init__(self, window: "MainWindow", control: str, text: str,
+                 before: _Snapshot, after: _Snapshot):
+        super().__init__(text)
+        self.window, self.control = window, control
+        self.before, self.after = before, after
+        self._pushed = False
+        self._stamp = time.monotonic()
+
+    def id(self) -> int:
+        return zlib.crc32(self.control.encode()) & 0x7FFFFFFF
+
+    def redo(self) -> None:
+        if not self._pushed:  # the edit was already applied when it was recorded
+            self._pushed = True
+            return
+        self.window._apply_snapshot(self.after)
+
+    def undo(self) -> None:
+        self.window._apply_snapshot(self.before)
+
+    def mergeWith(self, other) -> bool:
+        if (not isinstance(other, EditCommand) or other.control != self.control
+                or set(other.after.clips) != set(self.after.clips)
+                or other._stamp - self._stamp > self.MERGE_WINDOW):
+            return False
+        self.after = other.after
+        self._stamp = other._stamp
+        self.setText(other.text())
+        return True
 
 
 class MainWindow(QMainWindow):
@@ -80,6 +151,8 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
         self._counts: Counter[str] = Counter()
 
+        self.undo_stack = QUndoStack(self)
+        self.undo_stack.setUndoLimit(200)
         self.loader = FrameLoader(self)
         self.runner = QueueRunner(self)
         self.engine = ResolveEngine(self)
@@ -88,6 +161,11 @@ class MainWindow(QMainWindow):
         self.viewer = ViewerPanel(self.loader)
         self.clip_box = ClipBox()
         self.settings = SettingsPanel()
+        self.settings.edit_handler = self._record_edit
+        self.clip_box.edit_handler = self._record_edit
+        self.clip_box.current_frame_provider = self._viewer_frame
+        self.viewer.set_live_preview(self._live_params, lambda: self.engine.ready,
+                                     self._request_engine_for_preview)
         self.log = QPlainTextEdit()
         self.log.setObjectName("log")
         self.log.setReadOnly(True)
@@ -134,7 +212,26 @@ class MainWindow(QMainWindow):
         row.addWidget(glyph, 0, Qt.AlignmentFlag.AlignVCenter)
         row.addWidget(wordmark, 0, Qt.AlignmentFlag.AlignVCenter)
         row.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        row.addSpacing(8)
+        self.undo_button = QPushButton("Undo")
+        self.redo_button = QPushButton("Redo")
+        for button, step in ((self.undo_button, self.undo_stack.undo),
+                             (self.redo_button, self.undo_stack.redo)):
+            button.setEnabled(False)
+            button.clicked.connect(step)
+            row.addWidget(button)
+        self.undo_stack.canUndoChanged.connect(self.undo_button.setEnabled)
+        self.undo_stack.canRedoChanged.connect(self.redo_button.setEnabled)
+        self.undo_stack.undoTextChanged.connect(
+            lambda text: self.undo_button.setToolTip(f"Undo {text}" if text else "Nothing to undo"))
+        self.undo_stack.redoTextChanged.connect(
+            lambda text: self.redo_button.setToolTip(f"Redo {text}" if text else "Nothing to redo"))
         row.addStretch(1)
+        self.check_button = QPushButton("System check")
+        self.check_button.setToolTip("Check the GPU, ffmpeg, model files and disk space, "
+                                     "and create a support file.")
+        self.check_button.clicked.connect(self.show_system_check)
+        row.addWidget(self.check_button)
         self.engine_status = QLabel("Single-frame OFX · temporal keying in the queue")
         self.engine_status.setObjectName("subtle")
         self.engine_button = QPushButton("Start OFX engine")
@@ -243,6 +340,9 @@ class MainWindow(QMainWindow):
         self.clip_box.edited.connect(self.queue.refresh)
         self.clip_box.edited.connect(lambda _clip: self._show_selection())
         self.settings.changed.connect(self._show_selection)
+        self.settings.copy_to_all_requested.connect(self.copy_settings_to_all)
+        self.settings.reset_requested.connect(self.reset_settings)
+        self.settings.make_default_requested.connect(self.make_settings_default)
         self.queue.changed.connect(self._save_session)
         self.queue.itemSelectionChanged.connect(self._save_session)
         self.clip_box.edited.connect(lambda _clip: self._save_session())
@@ -258,6 +358,13 @@ class MainWindow(QMainWindow):
         self.log_toggle.toggled.connect(self.log.setVisible)
         self.run_button.clicked.connect(self.run_queue)
         self.stop_button.clicked.connect(self.runner.stop)
+        undo = self.undo_stack.createUndoAction(self, "Undo")
+        redo = self.undo_stack.createRedoAction(self, "Redo")
+        undo.setShortcut(QKeySequence(QKeySequence.StandardKey.Undo))
+        redo.setShortcuts([QKeySequence(QKeySequence.StandardKey.Redo),
+                           QKeySequence("Ctrl+Shift+Z")])
+        self.addActions([undo, redo])
+        self.undo_action, self.redo_action = undo, redo
         add = QShortcut(QKeySequence(QKeySequence.StandardKey.Open), self)
         add.activated.connect(self.browse_clips)
         remove = QShortcut(QKeySequence(QKeySequence.StandardKey.Delete), self.queue)
@@ -268,6 +375,10 @@ class MainWindow(QMainWindow):
         if not paths:
             return
         found = [clip for path in paths for clip in discover(path)]
+        for clip in found:
+            # Each clip owns a copy of the defaults from the moment it is added.
+            if clip.settings is None:
+                clip.settings = resolve_settings(None, self.settings.defaults())
         added = self.queue.add(found)
         if added:
             self.status.setText(f"Added {len(added)} clip{'s' if len(added) != 1 else ''}.")
@@ -300,7 +411,7 @@ class MainWindow(QMainWindow):
 
     def _queue_snapshot(self) -> SessionState:
         return SessionState(
-            self.queue.clips(), self.settings.settings(),
+            self.queue.clips(), self.settings.defaults(),
             [str(clip.source) for clip in self.queue.selected_clips()], self._active_job)
 
     def export_queue(self) -> None:
@@ -379,7 +490,8 @@ class MainWindow(QMainWindow):
             lease.unlock()
         self._counts.clear()
         self.progress.setValue(0)
-        self._show_selection()
+        self.undo_stack.clear()
+        self._show_selection(force_settings=True)
         QSettings().setValue("window/queueDir", str(path.parent))
         missing = sum(not clip.source.exists() or
                       (clip.hint_path is not None and not clip.hint_path.exists()) for clip in state.clips)
@@ -389,7 +501,7 @@ class MainWindow(QMainWindow):
         self.status.setText(message)
 
     def _output_dir(self, clip: Clip) -> Path:
-        settings = self.settings.settings()
+        settings = self.settings.settings()  # output_parent is app-level, shown as the default
         target = clip.output_dir or output_dir_for(clip, settings.output_parent)
         if find_outputs(clip, target):
             return target
@@ -408,10 +520,11 @@ class MainWindow(QMainWindow):
             return {}
         return find_outputs(clip, self._output_dir(clip))
 
-    def _show_selection(self) -> None:
+    def _show_selection(self, force_settings: bool = False) -> None:
         clips = self.queue.selected_clips()
         self.clip_box.set_clips(clips)
         clip = clips[0] if clips else None
+        self.settings.set_targets(clips, force=force_settings)
         self.settings.set_sequence_source(clip.is_frames if clip is not None else None)
         self.settings.set_camera_profile_selected(
             bool(clips) and any(item.input_color_space != "legacy" for item in clips),
@@ -422,6 +535,133 @@ class MainWindow(QMainWindow):
         self.viewer.set_input_range(settings.input_range)
         self.viewer.set_display_mapping(settings.display_mapping)
         self.viewer.set_clip(clip, self._outputs(clip), self._output_dir(clip) if clip else None)
+        self._update_estimate()
+
+    def _clip_settings(self, clip: Clip) -> JobSettings:
+        return resolve_settings(clip.settings, self.settings.defaults())
+
+    def _update_estimate(self) -> None:
+        clips = self.queue.selected_clips()
+        if len(clips) != 1:
+            self.clip_box.set_estimate("")
+            return
+        from .estimate import clip_estimate, summary_text
+        clip = clips[0]
+        settings = self._clip_settings(clip)
+        destination = output_dir_for(clip, settings.output_parent)
+        self.clip_box.set_estimate(summary_text(clip_estimate(clip, settings), destination,
+                                                settings.auto_vram))
+
+    def _live_params(self) -> dict:
+        clips = self.queue.selected_clips()
+        settings = self._clip_settings(clips[0]) if clips else self.settings.defaults()
+        return dict(despill=settings.despill_strength, despill_color=settings.despill_color,
+                    despill_method=settings.despill_method, model_scale=settings.model_scale,
+                    low_memory=not settings.auto_vram and settings.low_vram)
+
+    def _request_engine_for_preview(self) -> None:
+        # The queue owns the GPU while it renders; the engine restarts afterwards.
+        if self.runner.is_running() or self.engine.proc is not None:
+            return
+        self.log.appendPlainText("Starting the OFX engine for frame preview.")
+        self.engine.start()
+
+    def _check_disk_space(self, clips: list[Clip]) -> bool:
+        """Warn before a run whose estimated outputs exceed free disk space."""
+        from .estimate import clip_estimate, disk_shortfalls, format_bytes
+        items = []
+        for clip in clips:
+            settings = self._clip_settings(clip)
+            estimate = clip_estimate(clip, settings)
+            if estimate is not None:
+                items.append((output_dir_for(clip, settings.output_parent), estimate["disk_bytes"]))
+        short = disk_shortfalls(items)
+        if not short:
+            return True
+        lines = "\n".join(f"{path}: needs ≈ {format_bytes(needed)}, {format_bytes(free)} free"
+                          for path, needed, free in short)
+        answer = QMessageBox.warning(
+            self, "Not enough disk space?",
+            "The estimated output size of the pending clips exceeds the free space:\n\n"
+            f"{lines}\n\nEstimates are approximate. Start the queue anyway?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        return answer == QMessageBox.StandardButton.Yes
+
+    # --- undoable edits ---------------------------------------------------------
+
+    def _viewer_frame(self) -> int | None:
+        """The viewer's current 0-based frame, or None when no media is shown."""
+        return self.viewer._index if self.viewer._count else None
+
+    def _snapshot(self, clips) -> _Snapshot:
+        return _Snapshot(self.settings.defaults(), {clip: _capture(clip) for clip in clips})
+
+    def _record_edit(self, clips, control: str, text: str, mutate) -> None:
+        """Run ``mutate`` (which changes the defaults and/or ``clips``) and put the
+        change on the undo stack. Running clips are never touched."""
+        clips = [clip for clip in clips if clip.status != RUNNING]
+        before = self._snapshot(clips)
+        mutate()
+        after = self._snapshot(clips)
+        if before.defaults == after.defaults and before.clips == after.clips:
+            return
+        self.undo_stack.push(EditCommand(self, control, text, before, after))
+
+    def _apply_snapshot(self, snap: _Snapshot) -> None:
+        self.settings.set_defaults(snap.defaults)
+        for clip, state in snap.clips.items():
+            if clip.status == RUNNING:
+                continue  # a running clip's settings are frozen
+            _reinstate(clip, state)
+            self.queue.refresh(clip)
+        self._show_selection(force_settings=True)
+        self._save_session()
+
+    def copy_settings_to_all(self) -> None:
+        """Give every clip that is not running the settings shown in the panel."""
+        shown = resolve_settings(self.settings.settings(), self.settings.defaults())
+        clips = [clip for clip in self.queue.clips() if clip.status != RUNNING]
+
+        def mutate() -> None:
+            for clip in clips:
+                clip.settings = shown.copy()
+
+        self._record_edit(clips, "copy-all", "Copy settings to all clips", mutate)
+        self._after_bulk_edit(f"Copied settings to {len(clips)} clip{'s' if len(clips) != 1 else ''}.")
+
+    def reset_settings(self) -> None:
+        """Selected clips go back to the defaults; with no selection the defaults
+        themselves return to the factory values."""
+        targets = self.settings.editable_targets()
+        current = self.settings.defaults()
+
+        def mutate() -> None:
+            if targets:
+                for clip in targets:
+                    clip.settings = resolve_settings(None, current)
+            else:
+                fresh = JobSettings(temp_dir=current.temp_dir, output_parent=current.output_parent)
+                self.settings.set_defaults(fresh)
+
+        self._record_edit(targets, "reset", "Reset settings", mutate)
+        self._after_bulk_edit("Settings reset.")
+
+    def make_settings_default(self) -> None:
+        shown = resolve_settings(self.settings.settings(), self.settings.defaults())
+
+        def mutate() -> None:
+            self.settings.set_defaults(shown)
+
+        self._record_edit([], "make-default", "Set as defaults", mutate)
+        self._after_bulk_edit("These settings are now the defaults for new clips.")
+
+    def _after_bulk_edit(self, message: str) -> None:
+        for clip in self.queue.clips():
+            self.queue.refresh(clip)
+        self._show_selection(force_settings=True)
+        self._save_session()
+        self.status.setText(message)
 
     def run_queue(self) -> None:
         if self.runner.is_running():
@@ -433,7 +673,7 @@ class MainWindow(QMainWindow):
             self.status.setText("Nothing pending. To rerender a clip, right-click it and choose Run again.")
             return
         from corridorkey.outputs import source_identity, validate_destination
-        settings = self.settings.settings()
+        settings = self.settings.defaults()
         destinations = {}
         try:
             for clip in self.queue.clips():
@@ -452,7 +692,15 @@ class MainWindow(QMainWindow):
         except (ValueError, OSError) as exc:
             self.status.setText(str(exc))
             return
-        self.engine.stop()
+        if not self._check_disk_space([clip for clip in self.queue.clips() if clip.status == QUEUED]):
+            self.status.setText("Queue not started: free disk space or change the output format.")
+            return
+        self._engine_paused = self.engine.proc is not None
+        if self._engine_paused:
+            msg = "OFX engine paused while the queue renders; it will restart afterwards."
+            self.log.appendPlainText(msg)
+            self.engine.stop()
+            self.engine_status.setText(msg)
         self.engine_button.setEnabled(False)
         self._counts.clear()
         self.loader.release()
@@ -460,7 +708,7 @@ class MainWindow(QMainWindow):
         self.run_button.setEnabled(False)
         self.import_queue_button.setEnabled(False)
         self.stop_button.setEnabled(True)
-        self.runner.start(self.queue.next_queued, self.settings.settings())
+        self.runner.start(self.queue.next_queued, self.settings.defaults())
 
     def _on_clip_started(self, clip: Clip) -> None:
         if clip in self.queue.selected_clips():
@@ -491,6 +739,11 @@ class MainWindow(QMainWindow):
 
     def _on_run_finished(self) -> None:
         self.engine_button.setEnabled(True)
+        if getattr(self, "_engine_paused", False):
+            self._engine_paused = False
+            if self.engine.proc is None:
+                self.log.appendPlainText("Restarting the OFX engine.")
+                self.engine.start()
         self.settings.setEnabled(True)
         self.run_button.setEnabled(True)
         self.import_queue_button.setEnabled(True)
@@ -502,6 +755,12 @@ class MainWindow(QMainWindow):
         timing = getattr(self.runner, "last_run_timing", "")
         self.status.setText(f"{summary} {timing}" if timing else summary)
         self.clip_box.refresh()
+
+    def show_system_check(self) -> None:
+        from .diagnostics import SystemCheckDialog
+        dialog = SystemCheckDialog(self.settings.defaults().temp_dir, self.session.path.parent,
+                                   self.log.toPlainText, self)
+        dialog.exec()
 
     def _toggle_engine(self) -> None:
         if self.engine.proc is None:
@@ -632,6 +891,7 @@ class MainWindow(QMainWindow):
         store.setValue("window/vsplit", self.vsplit.saveState())
         store.setValue("window/log", self.log_toggle.isChecked())
         self.loader.shutdown()
+        self.viewer.shutdown()
         self.engine.stop()
         self.gpu.shutdown()
         self.session.close()

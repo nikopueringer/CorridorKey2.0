@@ -423,10 +423,12 @@ def test_close_readers_attempts_all_and_preserves_active_error(capsys):
 
 @pytest.mark.parametrize("frame_name", ["cutout_000000.exr", "shot_cutout_000000.exr"])
 def test_ofx_engine_consumes_committed_path_returned_by_runtime(monkeypatch, frame_name):
-    from ofx.worker import Engine
+    from ofx.worker import Engine, FrameKeyer
     from corridorkey import color_utils
 
     engine = object.__new__(Engine)
+    FrameKeyer.__init__(engine)  # result cache, without loading a model
+    engine._chunking = None
     engine.device = torch.device("cpu")
     engine.model = _Model()
     pixels = np.zeros((2, 2, 4), dtype=np.float32)

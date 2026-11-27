@@ -18,7 +18,9 @@ from typing import Any
 from PySide6.QtCore import QLockFile, QStandardPaths
 
 from .clips import Clip, DONE, FAILED, QUEUED, RUNNING, STOPPED
-from .command import JobSettings
+from .command import (
+    DESPILL_COLORS, DESPILL_METHODS, GLOBAL_FIELDS, MODEL_SCALE_RANGE, JobSettings, frame_range_error,
+)
 
 
 SESSION_VERSION = 1
@@ -108,6 +110,14 @@ def _clip_from_dict(data: Any) -> Clip:
         detail = "Stopped before completion; select Run queue to restart from the first frame."
         timing_summary = ""
 
+    in_frame, out_frame = data.get("in_frame"), data.get("out_frame")
+    error = frame_range_error(in_frame, out_frame)
+    if error:
+        raise ValueError(error)
+    clip_settings = None
+    if data.get("settings") is not None:
+        clip_settings = _settings_from_dict(data["settings"], "clip settings")
+
     return Clip(
         path=path,
         source=source,
@@ -120,7 +130,26 @@ def _clip_from_dict(data: Any) -> Clip:
         detail=detail,
         timing_summary=timing_summary,
         output_dir=output_dir,
+        settings=clip_settings,
+        in_frame=in_frame,
+        out_frame=out_frame,
     )
+
+
+def _settings_from_dict(data: Any, what: str) -> JobSettings:
+    """Build and validate JobSettings; keys from older/newer versions are ignored."""
+    if not isinstance(data, dict):
+        raise ValueError(f"{what} must be an object")
+    data = dict(data)
+    if data.get("mapping_output") == "all":
+        data["mapping_output"] = "sdr"
+    allowed = set(JobSettings.__dataclass_fields__)
+    try:
+        settings = JobSettings(**{k: v for k, v in data.items() if k in allowed})
+        _validate_settings(settings)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid {what}: {exc}") from exc
+    return settings
 
 
 def _state_to_payload(state: SessionState) -> dict[str, Any]:
@@ -151,6 +180,16 @@ def _state_to_payload(state: SessionState) -> dict[str, Any]:
         for name in _CLIP_FIELDS:
             value = getattr(clip, name)
             row[name] = str(value) if isinstance(value, Path) else value
+        if clip.settings is not None:
+            if not isinstance(clip.settings, JobSettings):
+                raise TypeError("clip.settings must be JobSettings or None")
+            # temp_dir and output_parent are app-level: kept in the global block.
+            row["settings"] = {k: v for k, v in clip.settings.to_dict().items()
+                               if k not in GLOBAL_FIELDS}
+        if clip.in_frame is not None:
+            row["in_frame"] = clip.in_frame
+        if clip.out_frame is not None:
+            row["out_frame"] = clip.out_frame
         # Preserve the exact live status in the file. It is normalized only
         # after a subsequent launch has acquired the session lock.
         _clip_from_dict(row)
@@ -186,6 +225,12 @@ def _validate_settings(settings: JobSettings) -> None:
     if not settings.outputs or any(value not in {"alpha", "fg", "cutout", "checker"}
                                    for value in settings.outputs):
         raise ValueError("invalid output selection")
+    if settings.despill_color not in DESPILL_COLORS:
+        raise ValueError(f"unsupported despill_color: {settings.despill_color!r}")
+    if settings.despill_method not in DESPILL_METHODS:
+        raise ValueError(f"unsupported despill_method: {settings.despill_method!r}")
+    if not MODEL_SCALE_RANGE[0] <= settings.model_scale <= MODEL_SCALE_RANGE[1]:
+        raise ValueError("model_scale must be between 0.25 and 1.0")
     for key, low, high in (("hann_chunk", 1, 400), ("hann_stride", 1, 400),
                            ("num_frames", 0, 2**31 - 1), ("frame_dir_fps", 1, 240)):
         if not low <= getattr(settings, key) <= high:
@@ -208,17 +253,15 @@ def _state_from_payload(payload: Any) -> SessionState:
         raise ValueError("session selected_sources must be an array of strings")
     # Treat invalid setting values as a corrupt snapshot rather than silently
     # replacing the user's settings with defaults.
-    settings_data = dict(payload["settings"])
-    if settings_data.get("mapping_output") == "all":
-        settings_data["mapping_output"] = "sdr"
-    allowed_settings = set(JobSettings.__dataclass_fields__)
-    try:
-        settings = JobSettings(**{k: v for k, v in settings_data.items() if k in allowed_settings})
-        _validate_settings(settings)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"invalid job settings: {exc}") from exc
+    settings = _settings_from_dict(payload["settings"], "job settings")
     try:
         clips = [_clip_from_dict(row) for row in payload["clips"]]
+        for clip in clips:
+            # Per-clip settings: older sessions had none, so every clip takes the
+            # session defaults. App-level fields always come from the global block.
+            base = clip.settings if clip.settings is not None else settings
+            clip.settings = replace(base, outputs=list(base.outputs),
+                                    temp_dir=settings.temp_dir, output_parent=settings.output_parent)
         identities = [os.path.normcase(str(clip.source.resolve())) for clip in clips]
         if len(set(identities)) != len(identities):
             raise ValueError("duplicate queue sources")
@@ -292,11 +335,8 @@ def _queue_file_paths(payload: dict, base: Path) -> None:
         payload["selected_sources"] = [absolute(value) for value in payload["selected_sources"]]
 
 
-def _validate_queue_file(state: SessionState) -> None:
-    """Reject edited values that widgets would silently replace or clamp."""
-    from corridorkey.camera_color import PROFILES
+def _validate_queue_settings(settings: JobSettings) -> None:
     from corridorkey.display_mapping import PRESET_OPTIONS
-    from .clips import HINT_NONE, HINT_FIRST_FRAME, HINT_VIDEO
 
     options = {
         "output_format": {"video", "prores", "exr"},
@@ -306,17 +346,29 @@ def _validate_queue_file(state: SessionState) -> None:
         "display_mapping": {key for _, key in PRESET_OPTIONS},
         "mapping_output": {"off", "sdr"}, "frame_colour": {"auto", "linear", "srgb"},
         "start_mode": {"begin", "middle", "random_middle"},
+        "despill_color": set(DESPILL_COLORS), "despill_method": set(DESPILL_METHODS),
     }
     for name, choices in options.items():
-        if getattr(state.settings, name) not in choices:
-            raise ValueError(f"unsupported {name}: {getattr(state.settings, name)!r}")
+        if getattr(settings, name) not in choices:
+            raise ValueError(f"unsupported {name}: {getattr(settings, name)!r}")
     for name in ("despill_strength", "hint_quality", "carry_hint_quality"):
-        if not 0 <= getattr(state.settings, name) <= 1:
+        if not 0 <= getattr(settings, name) <= 1:
             raise ValueError(f"{name} must be between 0 and 1")
-    if state.settings.hann_stride > state.settings.hann_chunk:
+    if settings.hann_stride > settings.hann_chunk:
         raise ValueError("hann_stride cannot exceed hann_chunk")
-    if state.settings.num_frames > 1_000_000:
+    if settings.num_frames > 1_000_000:
         raise ValueError("num_frames cannot exceed 1000000")
+
+
+def _validate_queue_file(state: SessionState) -> None:
+    """Reject edited values that widgets would silently replace or clamp."""
+    from corridorkey.camera_color import PROFILES
+    from .clips import HINT_NONE, HINT_FIRST_FRAME, HINT_VIDEO
+
+    _validate_queue_settings(state.settings)
+    for clip in state.clips:
+        if clip.settings is not None:
+            _validate_queue_settings(clip.settings)
     for clip in state.clips:
         if clip.input_color_space not in PROFILES:
             raise ValueError(f"unsupported camera profile: {clip.input_color_space!r}")

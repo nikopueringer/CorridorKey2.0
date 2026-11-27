@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import platform
 from pathlib import Path
 import shutil
 import subprocess
@@ -54,9 +55,10 @@ def main(argv=None):
         raise SystemExit("OpenDRT source differs from the pinned v1.1.0 reference.")
     build = ROOT / "corridorkey/native/build"
     build.mkdir(parents=True, exist_ok=True)
-    target = build / "opendrt.so"
+    machine = platform.machine().lower() or "unknown"
+    target = build / f"opendrt-{sys.platform}-{machine}.so"
     with tempfile.TemporaryDirectory(prefix="opendrt-", dir=build) as temp:
-        output = Path(temp) / "opendrt.so"
+        output = Path(temp) / target.name
         subprocess.run([
             compiler, "-std=c++17", "-O3", "-fPIC", "-pthread", "-ffp-contract=off",
             "-dynamiclib" if sys.platform == "darwin" else "-shared",

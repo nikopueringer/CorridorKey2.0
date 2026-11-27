@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import cv2
 import numpy as np
-from ofx.protocol import REQUEST, REQUEST_MAGIC, RESPONSE, RESPONSE_MAGIC, default_socket, receive
+from ofx.protocol import REQUEST_V2, REQUEST_MAGIC_V2, RESPONSE, RESPONSE_MAGIC, default_socket, receive
 
 
 def main():
@@ -26,6 +26,11 @@ def main():
     parser.add_argument("--socket", type=Path, default=default_socket())
     parser.add_argument("--linear", action="store_true")
     parser.add_argument("--compare", type=Path)
+    parser.add_argument("--despill", type=float, default=0.5)
+    parser.add_argument("--scale", type=float, default=1.0, help="internal resolution 0.25..1.0")
+    parser.add_argument("--color", choices=("auto", "green", "blue"), default="auto")
+    parser.add_argument("--method", choices=("average", "max", "min"), default="average")
+    parser.add_argument("--low-memory", action="store_true")
     args = parser.parse_args()
     image = cv2.imread(str(args.input), cv2.IMREAD_UNCHANGED)
     if image is None or image.ndim != 3 or image.shape[2] not in (3, 4):
@@ -43,7 +48,7 @@ def main():
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(600)
         connection.connect(str(args.socket))
-        connection.sendall(REQUEST.pack(REQUEST_MAGIC, w, h, 4, int(args.linear), 0.5, len(payload)) + payload)
+        connection.sendall(REQUEST_V2.pack(REQUEST_MAGIC_V2, w, h, 4, int(args.linear) | (2 if args.low_memory else 0), args.despill, len(payload), args.scale, {"auto": 0, "green": 1, "blue": 2}[args.color], {"average": 0, "max": 1, "min": 2}[args.method]) + payload)
         magic, status, size = RESPONSE.unpack(receive(connection, RESPONSE.size))
         if magic != RESPONSE_MAGIC or size > max(len(payload), 16384):
             raise ValueError("Invalid engine response")

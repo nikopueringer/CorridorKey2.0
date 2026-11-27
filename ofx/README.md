@@ -72,7 +72,21 @@ will not pick up this user-local path unless configured separately.
 5. Select keyed RGBA, matte or foreground view and adjust despill. Keyed RGBA
    is premultiplied. On the Color page, connect the node's alpha output to an
    Alpha Output when using the matte to composite the clip.
-6. After starting/restarting an engine, press **Refresh / retry engine** if a
+6. Optional controls:
+   - **Internal resolution**: Full, Two thirds or Half (model scale 1.0, 2/3, 0.5).
+     Lower is faster and uses less GPU memory; the result is resampled back to
+     the frame size.
+   - **Despill colour**: Auto (detected from the input frame), Green or Blue.
+   - **Despill method**: Average (default, balanced), Max (gentle) or Min (strong).
+   - **Low GPU memory** (off by default): offloads model stages to the CPU
+     between phases. Much slower; enable it only if the GPU runs out of memory.
+     With it off the model stays resident on the GPU between frames.
+
+   Despill strength, colour and method are applied to the cached model output,
+   so changing them does not re-run the model. Changing the input pixels,
+   colour space, internal resolution or low-memory mode does. The worker keeps
+   the raw result of the last two frames (up to 1 GiB each at the maximum size).
+7. After starting/restarting an engine, press **Refresh / retry engine** if a
    previous render failed.
 
 For headless use, `./scripts/resolve_engine.sh` starts the same worker. It
@@ -103,8 +117,14 @@ are covered by the macOS mock-host and worker tests.
 - Inference is not real-time playback. Resolve's render cache can help with
   playback; each effect also keeps one exact input/result in memory.
 - Linux x86-64 or macOS arm64, progressive frames and CPU-side float RGBA host buffers only.
-  No CUDA zero-copy. Maximum 16,777,216 pixels and 8192 on either side; native
-  UHD/DCI 4K fits, full 8K exceeds the protocol limit.
+  No CUDA zero-copy. Maximum 67,108,864 pixels (8192 x 8192) and 8192 on either
+  side, so UHD, DCI 4K, 6K and full 8K fit. A frame of that size needs 1 GiB for
+  the request and the same for the result, plus scratch space, and may not fit
+  in GPU memory; use Internal resolution or Low GPU memory for large frames.
+  Set `CORRIDORKEY_OFX_SCRATCH` to a directory on a fast disk to relocate the
+  worker's per-frame scratch files (default: the system temp directory).
+- NaN and infinite input pixels are sanitized (NaN to 0, +/-Inf to +/-65504)
+  instead of failing the frame; an engine result that is not finite is still an error.
 - Cancellation discards queued obsolete frames and checks between model
   phases/windows. An already executing GPU operation cannot be preempted.
 - Source alpha is multiplied with predicted alpha. Matte and foreground
@@ -128,6 +148,10 @@ QT_QPA_PLATFORM=offscreen venv/bin/python -m pytest tests -q
 # With the CUDA engine running:
 venv/bin/python scripts/smoke_test_ofx.py input.png /tmp/keyed.npy
 ```
+
+The socket protocol is version 2 (`CK2REQ02`, 44-byte header, see
+`ofx/protocol.py`); the worker also accepts the original version 1 header with
+its old fixed behaviour (green/average despill, low-memory mode, full resolution).
 
 Coverage includes OFX lifecycle, float buffer strides/orientation,
 premultiplication, cache invalidation, unavailable/busy engines, malformed

@@ -9,6 +9,7 @@
 #include <cassert>
 #include <chrono>
 #include <cstddef>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -146,19 +147,22 @@ int main(int argc,char** argv) {
     for (auto& c : blockers) { c=socket(AF_UNIX,SOCK_STREAM,0); assert(connect(c,(sockaddr*)&addr,sizeof(addr))==0); }
 #endif
     std::atomic<int> requests{0};
+    std::atomic<uint32_t> lastFlags{99}, lastColor{99}, lastMethod{99};std::atomic<float> lastScale{0.f},lastRed{-1.f},lastGreen{-1.f};
     std::thread server([&]{
       std::this_thread::sleep_for(std::chrono::milliseconds(250));
 #if !defined(__APPLE__)
       for (int i=0;i<2;i++) { int c=accept(listener,nullptr,nullptr); assert(c>=0); close(c); }
 #endif
-      for(int request=0;request<3;request++){
-        int c=accept(listener,nullptr,nullptr);assert(c>=0);char header[32];exact(c,header,32);
-        assert(!memcmp(header,"CK2REQ01",8));uint32_t bytes;memcpy(&bytes,header+28,4);assert(bytes==64);
+      for(int request=0;request<5;request++){
+        int c=accept(listener,nullptr,nullptr);assert(c>=0);char header[44];exact(c,header,44);
+        assert(!memcmp(header,"CK2REQ02",8));uint32_t bytes;memcpy(&bytes,header+28,4);assert(bytes==64);
+        {uint32_t v;float f;memcpy(&v,header+20,4);lastFlags=v;memcpy(&f,header+32,4);lastScale=f;memcpy(&v,header+36,4);lastColor=v;memcpy(&v,header+40,4);lastMethod=v;}
         std::vector<float> frame(bytes/4);exact(c,frame.data(),bytes);++requests;
         // Top row was at the beginning of negative-stride storage. Input is unpremultiplied.
-        assert(frame[0]>0.19f && frame[0]<0.21f);assert(frame[3]==0.5f);
+        lastRed=frame[0];lastGreen=frame[1];
+        if(request<2){assert(frame[0]>0.19f && frame[0]<0.21f);assert(frame[3]==0.5f);}
         char response[16];memcpy(response,"CK2RES01",8);uint32_t status=0;memcpy(response+8,&status,4);memcpy(response+12,&bytes,4);
-        if(request==2){uint32_t bad=65;memcpy(response+12,&bad,4);exact(c,response,16,true);close(c);continue;}
+        if(request==4){uint32_t bad=65;memcpy(response+12,&bad,4);exact(c,response,16,true);close(c);continue;}
         for(size_t i=3;i<frame.size();i+=4)frame[i]=0.25f;
         exact(c,response,16,true);exact(c,frame.data(),bytes,true);close(c);
     }});
@@ -169,20 +173,32 @@ int main(int argc,char** argv) {
 #endif
     assert(dst.pixels[0]>0.099f && dst.pixels[0]<0.101f);assert(dst.pixels[3]==0.25f);assert(dst.pixels[8]==-99.f);
     assert(call(kOfxImageEffectActionRender,&effect,&in)==kOfxStatOK);assert(requests==1); // cache hit
+    assert(lastFlags==0 && lastScale==1.0f && lastColor==0 && lastMethod==0);
     effect.params["output"].property.i[kOfxParamPropDefault]={1};
     assert(call(kOfxImageEffectActionRender,&effect,&in)==kOfxStatOK);assert(requests==1);assert(dst.pixels[0]==0.25f && dst.pixels[3]==1.f);
     effect.params["output"].property.i[kOfxParamPropDefault]={2};
     assert(call(kOfxImageEffectActionRender,&effect,&in)==kOfxStatOK);assert(dst.pixels[0]>0.399f && dst.pixels[0]<0.401f);
     effect.params["despill"].property.d[kOfxParamPropDefault]={0.75};
     assert(call(kOfxImageEffectActionRender,&effect,&in)==kOfxStatOK);assert(requests==2);
+    // Non-finite input is sanitized instead of failing the frame.
+    src.pixels[0]=std::nanf("");src.pixels[1]=INFINITY;
+    assert(call(kOfxImageEffectActionRender,&effect,&in)==kOfxStatOK);assert(requests==3);
+    assert(lastRed==0.f && std::isfinite(lastGreen) && lastGreen>60000.f);
+    // Every keying parameter must invalidate the result cache.
+    effect.params["resolution"].property.i[kOfxParamPropDefault]={2};
+    effect.params["despillColour"].property.i[kOfxParamPropDefault]={2};
+    effect.params["despillMethod"].property.i[kOfxParamPropDefault]={1};
+    effect.params["lowMemory"].property.i[kOfxParamPropDefault]={1};
+    assert(call(kOfxImageEffectActionRender,&effect,&in)==kOfxStatOK);assert(requests==4);
+    assert(lastFlags==2 && lastScale==0.5f && lastColor==2 && lastMethod==1);
     Property changed;changed.s[kOfxPropName]={"refresh"};call(kOfxActionInstanceChanged,&effect,&changed);
     assert(call(kOfxImageEffectActionRender,&effect,&in)==kOfxStatFailed);assert(lastError.find("wrong frame size")!=std::string::npos);
     server.join();close(listener);unlink(path.c_str());
     assert(call(kOfxImageEffectActionRender,&effect,&in)==kOfxStatFailed);assert(lastError.find("Start the OFX engine")!=std::string::npos);
-    assert(releases==14); // All acquired images released on success and failure.
+    assert(releases==18); // All acquired images released on success and failure.
     in.s[kOfxImageEffectPropFieldToRender]={kOfxImageFieldLower};
     assert(call(kOfxImageEffectActionRender,&effect,&in)==kOfxStatFailed);
-    assert(lastError.find("progressive")!=std::string::npos);assert(releases==14);
+    assert(lastError.find("progressive")!=std::string::npos);assert(releases==18);
     in.s.erase(kOfxImageEffectPropFieldToRender);
     abortRender=1;assert(call(kOfxImageEffectActionRender,&effect,&in)==kOfxStatOK);abortRender=0;
     Property prefs;assert(call(kOfxImageEffectActionGetClipPreferences,&effect,nullptr,&prefs)==kOfxStatOK);
