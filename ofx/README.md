@@ -78,6 +78,17 @@ will not pick up this user-local path unless configured separately.
      the frame size.
    - **Despill colour**: Auto (detected from the input frame), Green or Blue.
    - **Despill method**: Average (default, balanced), Max (gentle) or Min (strong).
+   - **Temporal context**: Off (default), 3, 5 or 9 frames. The plugin sends the
+     current frame plus 1, 2 or 4 neighbours each side (clamped to the clip's
+     frame range; unavailable or differently sized neighbours are skipped) and
+     the model runs them as one temporal window for steadier mattes. Only the
+     current frame is returned. **Cost: each output frame costs roughly as many
+     model frames as the window size** (about 3x, 5x or 9x slower than Off) and
+     needs more GPU memory, and the request carries that many frames
+     (at most 9 frames and 9 x 4096 x 4096 pixels in total; use Internal
+     resolution or fewer frames for large footage). Off behaves exactly as
+     before. Frames are not reused between outputs, so playback and render
+     both pay the full cost per frame. Changing the setting re-runs the model.
    - **Low GPU memory** (off by default): offloads model stages to the CPU
      between phases. Much slower; enable it only if the GPU runs out of memory.
      With it off the model stays resident on the GPU between frames.
@@ -112,8 +123,11 @@ are covered by the macOS mock-host and worker tests.
 
 ## Current limits
 
-- OFX is a **single-frame** keyer. Temporal windows and hints remain available
-  in the standalone queue, not inside this first OFX implementation.
+- OFX keys one frame at a time. Optional **Temporal context** (3, 5 or 9
+  frames) feeds neighbouring frames to the model but multiplies the cost per
+  output frame and has no hints or long-range carry-over; those remain in the
+  standalone queue. The window is re-keyed for every frame, so seeking is
+  still deterministic.
 - Inference is not real-time playback. Resolve's render cache can help with
   playback; each effect also keeps one exact input/result in memory.
 - Linux x86-64 or macOS arm64, progressive frames and CPU-side float RGBA host buffers only.
@@ -152,6 +166,10 @@ venv/bin/python scripts/smoke_test_ofx.py input.png /tmp/keyed.npy
 The socket protocol is version 2 (`CK2REQ02`, 44-byte header, see
 `ofx/protocol.py`); the worker also accepts the original version 1 header with
 its old fixed behaviour (green/average despill, low-memory mode, full resolution).
+Version 3 (`CK2REQ03`, 52 bytes) is sent only when Temporal context is on: the
+v2 fields plus frame count (1..9) and centre index, with the payload field giving
+one frame's size, followed by that many identically sized frames. Try it with
+`scripts/smoke_test_ofx.py input.png out.npy --temporal 5`.
 
 Coverage includes OFX lifecycle, float buffer strides/orientation,
 premultiplication, cache invalidation, unavailable/busy engines, malformed

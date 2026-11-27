@@ -5,7 +5,8 @@ import struct
 
 import pytest
 
-from ofx.protocol import (LINEAR, LOW_MEMORY, MAX_PIXELS, REQUEST, REQUEST_MAGIC_V1,
+from ofx.protocol import (LINEAR, LOW_MEMORY, MAX_FRAMES, MAX_PIXELS, MAX_TOTAL_PIXELS,
+                          REQUEST_MAGIC_V3, REQUEST_V3, REQUEST, REQUEST_MAGIC_V1,
                           REQUEST_MAGIC_V2, REQUEST_V1, REQUEST_V2, Request, default_socket,
                           parse_request, private_directory, read_request_header, receive,
                           peer_uid, disconnected)
@@ -71,7 +72,9 @@ def test_bad_v1_headers_rejected(kwargs):
 
 def test_unknown_magic_and_wrong_length():
     with pytest.raises(ValueError):
-        parse_request(b"CK2REQ03" + packet()[8:])
+        parse_request(b"CK2REQ09" + packet()[8:])
+    with pytest.raises(ValueError):
+        parse_request(b"CK2REQ03" + packet()[8:])  # v3 magic needs the 52-byte header
     with pytest.raises(ValueError):
         parse_request(packet()[:32])
 
@@ -128,3 +131,50 @@ def test_gui_sequence_order_matches_runtime(tmp_path):
         (tmp_path / n).touch()
     assert [str(p) for p in frame_files(tmp_path)] == frame_paths(tmp_path)
     assert [p.name for p in frame_files(tmp_path)] == ["f_1.PNG", "f_2.png", "f_10.png"]
+
+
+def packet_v3(w=16, h=8, frames=3, centre=1, size=None, **kw):
+    fields = {"channels": 4, "flags": 0, "despill": 0.5, "scale": 1.0, "color": 0, "method": 0, **kw}
+    return REQUEST_V3.pack(REQUEST_MAGIC_V3, w, h, fields["channels"], fields["flags"],
+                           fields["despill"], w * h * 16 if size is None else size,
+                           fields["scale"], fields["color"], fields["method"], frames, centre)
+
+
+def test_v3_header_valid():
+    assert REQUEST_V3.size == 52 and REQUEST_MAGIC_V3 == b"CK2REQ03"
+    got = parse_request(packet_v3(flags=LINEAR, color=2, method=1, scale=0.5))
+    assert (got.width, got.height, got.frames, got.centre) == (16, 8, 3, 1)
+    assert got.payload_bytes == 2048 and got.temporal  # payload is ONE frame
+    assert got.linear and got.color == "blue" and got.method == "max" and got.model_scale == 0.5
+    assert not parse_request(packet_v3(frames=1, centre=0)).temporal
+    assert parse_request(packet_v3(frames=MAX_FRAMES, centre=8)).frames == 9
+    # v1/v2 headers are unchanged and report a single frame.
+    assert parse_request(packet()).frames == 1 and parse_request(packet_v1()).centre == 0
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"frames": 0, "centre": 0}, {"frames": 10, "centre": 0}, {"frames": 3, "centre": 3},
+    {"frames": 3, "centre": 2 ** 32 - 1}, {"w": 0}, {"channels": 3}, {"flags": 4},
+    {"despill": 2.0}, {"scale": 0.1}, {"color": 3}, {"size": 1}, {"w": 8193, "h": 1}])
+def test_bad_v3_headers_rejected(kwargs):
+    with pytest.raises(ValueError):
+        parse_request(packet_v3(**kwargs))
+
+
+def test_v3_total_pixel_cap():
+    assert MAX_TOTAL_PIXELS == 9 * 4096 * 4096
+    assert parse_request(packet_v3(w=4096, h=4096, frames=9, centre=4)).frames == 9
+    assert parse_request(packet_v3(w=8192, h=8192, frames=2, centre=0)).frames == 2
+    with pytest.raises(ValueError, match="total pixels"):
+        parse_request(packet_v3(w=4096, h=4097, frames=9, centre=4))
+    with pytest.raises(ValueError, match="total pixels"):
+        parse_request(packet_v3(w=8192, h=8192, frames=3, centre=1))
+
+
+def test_read_request_header_v3():
+    a, b = socket.socketpair()
+    with a, b:
+        data = packet_v3()
+        a.sendall(data + b"pixels")
+        assert read_request_header(b) == data
+        assert receive(b, 6) == b"pixels"

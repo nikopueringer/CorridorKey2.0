@@ -1,8 +1,11 @@
 """Persistent CUDA/MPS worker for OpenFX. Start with python -m ofx.worker.
 
-One model, one inference at a time. OFX requests use independent single-frame
-windows, so seeking is deterministic. For temporal keying and hints use the
-desktop queue and import its EXR or ProRes 4444 output into Resolve.
+One model, one inference at a time. By default OFX requests use independent
+single-frame windows, so seeking is deterministic. Protocol v3 requests carry
+2..9 neighbouring frames (the plugin's "Temporal context"); they run as one
+temporal window and only the centre frame is returned, so each output frame
+costs about as many model frames as the window holds. For hints and long
+clips use the desktop queue and import its EXR or ProRes 4444 output.
 
 The model runs with despill disabled and the raw straight linear foreground
 and alpha are kept in a two-entry LRU keyed by the input pixels, transfer
@@ -26,7 +29,7 @@ import stat
 import tempfile
 import traceback
 
-from .protocol import (RESPONSE, RESPONSE_MAGIC, default_socket,
+from .protocol import (MAX_FRAMES, RESPONSE, RESPONSE_MAGIC, default_socket,
                        disconnected, parse_request, private_directory, read_request_header,
                        receive, send_error, peer_uid, MAX_SOCKET_PATH_BYTES)
 
@@ -48,12 +51,16 @@ def sanitize(pixels):
 
 
 def frame_config(device, scratch: Path, linear: bool, model_scale: float = 1.0,
-                 low_memory: bool = False):
-    """Single-frame config. Despill is always 0 here: it is applied afterwards
-    from a cached raw foreground so slider changes never re-run the model."""
+                 low_memory: bool = False, window: int = 1):
+    """One-window config (one frame, or ``window`` frames for temporal context).
+    chunk == stride == frame count gives a single un-overlapped window (the
+    runtime's window_starts returns [0] when frames <= chunk) and auto_vram
+    stays off so the window is never resized. Despill is always 0 here: it is
+    applied afterwards from a cached raw foreground so slider changes never
+    re-run the model."""
     from corridorkey.runtime import InferenceConfig
     cfg = InferenceConfig(
-        hann_chunk=1, hann_stride=1, low_vram=bool(low_memory), auto_vram=False,
+        hann_chunk=int(window), hann_stride=int(window), low_vram=bool(low_memory), auto_vram=False,
         carry_hint=False, outputs={"cutout"}, output_format="exr", exr_dtype="float",
         frame_dir_linear=linear, despill_strength=0.0, temp_dir=scratch,
         model_scale=float(model_scale),
@@ -82,18 +89,23 @@ class FrameKeyer:
 
     Subclasses implement ``_infer(pixels, linear, model_scale, low_memory,
     cancelled)`` returning float32 HxWx4: straight scene-linear foreground
-    (no despill) with predicted alpha.
+    (no despill) with predicted alpha. For temporal requests ``_infer`` is
+    additionally called with ``context=`` (list of N sanitized HxWx4 frames,
+    time ordered, centre included) and ``centre=`` and returns the centre frame.
     """
 
     def __init__(self):
         self._cache: OrderedDict = OrderedDict()
 
-    def _infer(self, pixels, linear, model_scale, low_memory, cancelled):
+    def _infer(self, pixels, linear, model_scale, low_memory, cancelled, context=None, centre=0):
         raise NotImplementedError
 
     def key(self, pixels, linear: bool, despill: float, cancelled=lambda: False, *,
             model_scale: float = 1.0, low_memory: bool = False,
-            color: str = "auto", method: str = "average"):
+            color: str = "auto", method: str = "average",
+            context=None, centre: int = 0):
+        """Key ``pixels``. With ``context`` (N frames, centre included) the
+        model sees the whole window; ``pixels`` must be the centre frame."""
         import numpy as np
         from corridorkey import color_utils
         from corridorkey.despill import despill_numpy, resolve_color, validate
@@ -101,10 +113,27 @@ class FrameKeyer:
         validate(color, method)
         pixels = sanitize(pixels)
         digest = hashlib.sha256(np.ascontiguousarray(pixels, dtype="<f4").data).hexdigest()
-        cache_key = (digest, pixels.shape, bool(linear), float(model_scale), bool(low_memory))
+        extra = {}
+        if context is None:
+            digests = (digest,)
+        else:
+            frames = [sanitize(frame) for frame in context]
+            if not 1 <= len(frames) <= MAX_FRAMES or not 0 <= centre < len(frames):
+                raise ValueError("Invalid temporal window")
+            if any(frame.shape != pixels.shape for frame in frames):
+                raise ValueError("Temporal frames must share one size")
+            digests = tuple(hashlib.sha256(np.ascontiguousarray(frame, dtype="<f4").data).hexdigest()
+                            for frame in frames)
+            if digests[centre] != digest:
+                raise ValueError("The centre frame must be the keyed frame")
+            if len(frames) > 1:
+                extra = {"context": frames, "centre": int(centre)}
+        # Single-frame keys: (digest,) and centre 0, as a window of one.
+        cache_key = (digests, int(centre) if extra else 0, pixels.shape, bool(linear),
+                     float(model_scale), bool(low_memory))
         raw = self._cache.get(cache_key)
         if raw is None:
-            raw = self._infer(pixels, linear, model_scale, low_memory, cancelled)
+            raw = self._infer(pixels, linear, model_scale, low_memory, cancelled, **extra)
             if raw.shape != pixels.shape:
                 raise RuntimeError("Engine returned an invalid frame")
             if not np.isfinite(raw).all():
@@ -162,7 +191,8 @@ class Engine(FrameKeyer):
                 low_vram_swin_window_batch=0, low_vram_full_attn_query_chunk_tokens=0))
             self._chunking = None
 
-    def _infer(self, pixels, linear, model_scale, low_memory, cancelled=lambda: False):
+    def _infer(self, pixels, linear, model_scale, low_memory, cancelled=lambda: False,
+               context=None, centre=0):
         import cv2
         import numpy as np
         from corridorkey.device import empty_cache
@@ -174,9 +204,14 @@ class Engine(FrameKeyer):
             root = Path(scratch)
             source = root / "input"
             source.mkdir()
-            if not cv2.imwrite(str(source / "frame.exr"), pixels[:, :, 2::-1]):
-                raise RuntimeError("Could not write the input EXR")
-            cfg = frame_config(self.device, root / "scratch", linear, model_scale, low_memory)
+            # Zero-padded names sort in time order, which the runtime relies on.
+            frames = list(context) if context is not None else [pixels]
+            for index, frame in enumerate(frames):
+                name = "frame.exr" if context is None else f"frame_{index:04d}.exr"
+                if not cv2.imwrite(str(source / name), frame[:, :, 2::-1]):
+                    raise RuntimeError("Could not write the input EXR")
+            cfg = frame_config(self.device, root / "scratch", linear, model_scale, low_memory,
+                               window=len(frames))
             hooks = []
             def check_cancel(*_):
                 if cancelled():
@@ -206,10 +241,12 @@ class Engine(FrameKeyer):
                 check_cancel()
                 # Runtime returns the committed cutout directory. Accept both
                 # older bare names and the clip-prefixed sequence filenames.
-                files = [path for path in outputs["cutout"].glob("*.exr") if path.is_file()]
-                if len(files) != 1:
-                    raise RuntimeError("Expected exactly one keyed EXR from the engine")
-                result = cv2.imread(str(files[0]), cv2.IMREAD_UNCHANGED)
+                files = sorted(path for path in outputs["cutout"].glob("*.exr") if path.is_file())
+                if len(files) != len(frames):
+                    raise RuntimeError(f"Expected {len(frames)} keyed EXR(s) from the engine, "
+                                       f"got {len(files)}")
+                result = cv2.imread(str(files[centre if context is not None else 0]),
+                                    cv2.IMREAD_UNCHANGED)
                 if result is None or result.shape != pixels.shape:
                     raise RuntimeError("Engine returned an invalid frame")
                 return np.ascontiguousarray(result[:, :, [2, 1, 0, 3]], dtype="<f4")
@@ -266,16 +303,18 @@ def serve(path: Path, engine_factory=Engine) -> None:
                             if peer_uid(conn) != os.getuid():
                                 raise PermissionError("Only the current user may connect")
                             req = parse_request(read_request_header(conn))
-                            size = req.payload_bytes
-                            pixels = np.frombuffer(receive(conn, size), dtype="<f4").reshape(
-                                req.height, req.width, 4)
+                            size = req.payload_bytes  # one frame
+                            frames = [np.frombuffer(receive(conn, size), dtype="<f4").reshape(
+                                req.height, req.width, 4) for _ in range(req.frames)]
+                            pixels = frames[req.centre]
                             if disconnected(conn):
                                 continue
+                            temporal = {"context": frames, "centre": req.centre} if req.temporal else {}
                             result = engine.key(
                                 pixels, req.linear, req.despill,
                                 cancelled=lambda: not running or disconnected(conn),
                                 model_scale=req.model_scale, low_memory=req.low_memory,
-                                color=req.color, method=req.method)
+                                color=req.color, method=req.method, **temporal)
                             payload = np.ascontiguousarray(result, dtype="<f4").tobytes()
                             if len(payload) != size:
                                 raise RuntimeError("Invalid engine response size")
