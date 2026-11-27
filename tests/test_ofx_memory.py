@@ -1,4 +1,5 @@
 from collections import OrderedDict
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -111,3 +112,33 @@ def test_mps_normal_mode_bounds_attention_without_offloading(monkeypatch, tmp_pa
     key(engine, 2.0)
     assert log == ["chunk:4096", "run:low_vram=False:scale=0.5:despill=0.0",
                    "run:low_vram=False:scale=1.0:despill=0.0"]
+
+
+def test_temporal_window_is_one_hann_window_and_returns_centre(monkeypatch, tmp_path):
+    import cv2
+    import corridorkey.runtime as runtime
+
+    engine, log = fake_engine(monkeypatch, tmp_path, "cuda")
+    (tmp_path / "out" / "frame.exr").unlink()
+    names = [f"cutout_{i:06d}.exr" for i in range(5)]
+    for name in names:
+        (tmp_path / "out" / name).touch()
+    written, configs, reads = [], [], []
+    monkeypatch.setattr(cv2, "imwrite", lambda path, image: written.append(Path(path).name) or True)
+
+    def fake_run(model, source, destination, cfg, writer, **kwargs):
+        configs.append((cfg.hann_chunk, cfg.hann_stride, cfg.auto_vram))
+        return {"cutout": tmp_path / "out"}
+
+    def fake_read(path, flags):
+        reads.append(Path(path).name)
+        return np.full((2, 3, 4), len(reads), dtype=np.float32)
+
+    monkeypatch.setattr(runtime, "run_inference", fake_run)
+    monkeypatch.setattr(cv2, "imread", fake_read)
+    frames = [np.full((2, 3, 4), v, dtype=np.float32) for v in range(5)]
+    engine.key(frames[2], True, 0.0, context=frames, centre=2)
+    assert written == [f"frame_{i:04d}.exr" for i in range(5)]
+    # One un-overlapped window of exactly N frames, never resized by auto VRAM.
+    assert configs == [(5, 5, False)]
+    assert reads == [names[2]]  # only the centre output is read back

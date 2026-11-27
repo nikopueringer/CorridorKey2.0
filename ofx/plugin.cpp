@@ -37,6 +37,11 @@ static_assert(uint64_t(maxPixels) * 16 < (uint64_t(1) << 32), "payload length mu
 constexpr float kScales[3] = {1.0f, 2.0f / 3.0f, 0.5f};
 // Protocol v2 request flags.
 constexpr uint32_t kFlagLinear = 1, kFlagLowMemory = 2;
+// "Temporal context" choice index -> frames on each side of the current one.
+constexpr int kRadii[4] = {0, 1, 2, 4};
+constexpr size_t maxFrames = 9;
+// Mirrors ofx/protocol.py MAX_TOTAL_PIXELS (9 frames of 4096 x 4096).
+constexpr uint64_t maxTotalPixels = uint64_t(maxFrames) * 4096 * 4096;
 // Non-finite grades must not fail the frame: NaN -> 0, +/-Inf -> +/-65504.
 float sanitize(float v) {
     if (std::isnan(v)) return 0.f;
@@ -44,10 +49,11 @@ float sanitize(float v) {
     return v;
 }
 struct KeyParams {
-    int colour = 0, resolution = 0, despillColour = 0, despillMethod = 0, lowMemory = 0;
+    int colour = 0, resolution = 0, despillColour = 0, despillMethod = 0, lowMemory = 0, temporal = 0;
     float despill = 0.5f;
     bool operator==(const KeyParams& o) const {
         return colour == o.colour && resolution == o.resolution && despillColour == o.despillColour &&
+               temporal == o.temporal &&
                despillMethod == o.despillMethod && lowMemory == o.lowMemory && despill == o.despill;
     }
 };
@@ -71,11 +77,11 @@ struct Cancelled {};
 struct Instance {
     OfxImageEffectHandle effect;
     OfxImageClipHandle source{}, output{};
-    OfxParamHandle colour{}, despill{}, mode{}, socket{}, resolution{}, despillColour{}, despillMethod{}, lowMemory{};
+    OfxParamHandle colour{}, despill{}, mode{}, socket{}, resolution{}, despillColour{}, despillMethod{}, lowMemory{}, temporal{};
     std::mutex mutex;
-    std::vector<float> previous, result;
+    std::vector<float> previous, result;  // previous: every window frame, concatenated
     std::string previousSocket;
-    int width = 0, height = 0;
+    int width = 0, height = 0, previousFrames = 1, previousCentre = 0;
     bool havePrevious = false;
     KeyParams previousParams;
 };
@@ -146,9 +152,17 @@ void transfer(int fd, void* buffer, size_t length, bool sending, OfxImageEffectH
 }
 void put32(char* p, uint32_t v) { std::memcpy(p, &v, 4); }
 uint32_t u32(const char* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
+// `input` holds `frames` consecutive width x height RGBA frames. One frame is
+// sent as protocol v2 (exactly as before temporal context existed); more
+// frames use v3 with the index of the frame to key. The reply is one frame.
 std::vector<float> infer(Instance& inst, const std::string& path, std::vector<float>& input,
-                         int width, int height, const KeyParams& kp) {
-    if (input.size() > maxPixels * 4) throw std::runtime_error("Frame exceeds 8192 per side / 67 megapixels");
+                         int width, int height, const KeyParams& kp, int frames, int centre) {
+    const size_t frameFloats = size_t(width) * height * 4;
+    if (frames < 1 || size_t(frames) > maxFrames || centre < 0 || centre >= frames || input.size() != frameFloats * frames)
+        throw std::runtime_error("Invalid temporal window");
+    if (frameFloats > maxPixels * 4) throw std::runtime_error("Frame exceeds 8192 per side / 67 megapixels");
+    if (uint64_t(frames) * width * height > maxTotalPixels)
+        throw std::runtime_error("Temporal context is too large for this frame size; choose fewer frames or a smaller frame");
     sockaddr_un address{}; address.sun_family = AF_UNIX;
     if (path.empty() || path.size() >= sizeof(address.sun_path)) throw std::runtime_error("Invalid engine socket path");
     std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
@@ -215,21 +229,24 @@ std::vector<float> infer(Instance& inst, const std::string& path, std::vector<fl
         throw std::runtime_error("Engine socket belongs to another user");
     // Protocol v2 header, little-endian: magic[8], width, height, channels(4),
     // flags, despill f32, payload bytes, model scale f32, despill colour,
-    // despill method (44 bytes).
-    std::array<char, 44> request{};
-    std::memcpy(request.data(), "CK2REQ02", 8);
+    // despill method (44 bytes). Protocol v3 (52 bytes, "CK2REQ03") appends
+    // frame count and centre index; its payload field is ONE frame's size.
+    const bool temporalRequest = frames > 1;
+    std::array<char, 52> request{};
+    std::memcpy(request.data(), temporalRequest ? "CK2REQ03" : "CK2REQ02", 8);
     put32(request.data()+8, uint32_t(width)); put32(request.data()+12, uint32_t(height));
     put32(request.data()+16, 4);
     put32(request.data()+20, (kp.colour == 1 ? kFlagLinear : 0) | (kp.lowMemory ? kFlagLowMemory : 0));
     const float despill = kp.despill, scale = kScales[kp.resolution];
     std::memcpy(request.data()+24, &despill, 4);
-    const uint32_t bytes = uint32_t(input.size() * sizeof(float));
+    const uint32_t bytes = uint32_t(frameFloats * sizeof(float));
     put32(request.data()+28, bytes);
     std::memcpy(request.data()+32, &scale, 4);
     put32(request.data()+36, uint32_t(kp.despillColour));
     put32(request.data()+40, uint32_t(kp.despillMethod));
-    transfer(sock.fd, request.data(), request.size(), true, inst.effect);
-    transfer(sock.fd, input.data(), bytes, true, inst.effect);
+    if (temporalRequest) { put32(request.data()+44, uint32_t(frames)); put32(request.data()+48, uint32_t(centre)); }
+    transfer(sock.fd, request.data(), temporalRequest ? 52 : 44, true, inst.effect);
+    transfer(sock.fd, input.data(), size_t(bytes) * size_t(frames), true, inst.effect);
     std::array<char, 16> response{};
     transfer(sock.fd, response.data(), response.size(), false, inst.effect);
     if (std::memcmp(response.data(), "CK2RES01", 8)) throw std::runtime_error("Invalid engine response");
@@ -240,10 +257,42 @@ std::vector<float> infer(Instance& inst, const std::string& path, std::vector<fl
         throw std::runtime_error(error);
     }
     if (size != bytes) throw std::runtime_error("Engine returned the wrong frame size");
-    std::vector<float> output(input.size());
+    std::vector<float> output(frameFloats);
     transfer(sock.fd, output.data(), bytes, false, inst.effect);
     for (float v : output) if (!std::isfinite(v)) throw std::runtime_error("Engine returned non-finite pixels");
     return output;
+}
+
+// Host (bottom-up) RGBA float -> the model's top-down straight RGBA.
+void convertFrame(const Image& source, bool premult, float* out, int width, int height, OfxImageEffectHandle effect) {
+    for (int y = 0; y < height; ++y) {
+        if (effects->abort(effect)) throw Cancelled{};
+        const float* src = source.pixel(source.bounds[0], source.bounds[3] - 1 - y);
+        float* dst = out + size_t(y) * width * 4;
+        for (int x = 0; x < width; ++x, src += 4, dst += 4) {
+            dst[3] = std::clamp(sanitize(src[3]), 0.f, 1.f);
+            for (int c = 0; c < 3; ++c) {
+                const float v = sanitize(src[c]);
+                dst[c] = premult ? (dst[3] > 1e-6f ? v / dst[3] : 0.f) : v;
+            }
+        }
+    }
+}
+bool isPremultiplied(const Image& image) { return getstr(image.handle, kOfxImageEffectPropPreMultiplication) == kOfxImagePreMultiplied; }
+// The source clip's frame range, when the host reports one.
+bool sourceRange(Instance& inst, double& first, double& last) {
+    OfxPropertySetHandle clip = nullptr;
+    if (effects->clipGetPropertySet(inst.source, &clip) != kOfxStatOK || !clip) return false;
+    double a = 0, b = 0;
+    if (props->propGetDouble(clip, kOfxImageEffectPropFrameRange, 0, &a) != kOfxStatOK ||
+        props->propGetDouble(clip, kOfxImageEffectPropFrameRange, 1, &b) != kOfxStatOK || !(a <= b)) return false;
+    first = a; last = b;
+    return true;
+}
+int temporalRadius(Instance& inst, double time) {
+    int choice = 0;
+    if (params->paramGetValueAtTime(inst.temporal, time, &choice) != kOfxStatOK || choice < 0 || choice > 3) return 0;
+    return kRadii[choice];
 }
 
 OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle in) {
@@ -261,39 +310,65 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle in) {
     check(params->paramGetValueAtTime(inst.despillColour, time, &kp.despillColour));
     check(params->paramGetValueAtTime(inst.despillMethod, time, &kp.despillMethod));
     check(params->paramGetValueAtTime(inst.lowMemory, time, &kp.lowMemory));
+    check(params->paramGetValueAtTime(inst.temporal, time, &kp.temporal));
     check(params->paramGetValueAtTime(inst.mode, time, &mode));
     check(params->paramGetValueAtTime(inst.despill, time, &despill));
     check(params->paramGetValueAtTime(inst.socket, time, &socketName));
     std::string path = socketName ? socketName : "";
     if (kp.colour < 0 || kp.colour > 1 || mode < 0 || mode > 2 || !std::isfinite(despill) || despill < 0 || despill > 1 ||
         kp.resolution < 0 || kp.resolution > 2 || kp.despillColour < 0 || kp.despillColour > 2 ||
-        kp.despillMethod < 0 || kp.despillMethod > 2 || kp.lowMemory < 0 || kp.lowMemory > 1)
+        kp.despillMethod < 0 || kp.despillMethod > 2 || kp.lowMemory < 0 || kp.lowMemory > 1 ||
+        kp.temporal < 0 || kp.temporal > 3)
         throw std::runtime_error("Invalid keying parameters");
     kp.despill = float(despill);
     Image source(inst.source, time), output(inst.output, time);
     const int width = source.bounds[2] - source.bounds[0], height = source.bounds[3] - source.bounds[1];
     // Host coordinates are bottom-up. The model's arrays are top-down.
-    std::vector<float> pixels(size_t(width) * height * 4);
-    const bool premult = getstr(source.handle, kOfxImageEffectPropPreMultiplication) == kOfxImagePreMultiplied;
-    for (int y = 0; y < height; ++y) {
+    // The window is the centre frame plus up to `radius` neighbours each side,
+    // limited to the clip's frame range. A neighbour that cannot be fetched or
+    // whose bounds/format differ is skipped, so the window may shrink.
+    const bool premult = isPremultiplied(source);
+    const size_t frameFloats = size_t(width) * height * 4;
+    const int radius = kRadii[kp.temporal];
+    if (radius && uint64_t(2 * radius + 1) * width * height > maxTotalPixels)
+        throw std::runtime_error("Temporal context is too large for this frame size; choose fewer frames or a smaller frame");
+    double first = time, last = time;
+    const bool haveRange = radius && sourceRange(inst, first, last);
+    std::vector<float> pixels;
+    pixels.reserve(frameFloats * size_t(2 * radius + 1));
+    int frames = 0, centre = 0;
+    for (int k = -radius; k <= radius; ++k) {
         if (effects->abort(effect)) throw Cancelled{};
-        const float* src = source.pixel(source.bounds[0], source.bounds[3] - 1 - y);
-        float* dst = pixels.data() + size_t(y) * width * 4;
-        for (int x = 0; x < width; ++x, src += 4, dst += 4) {
-            dst[3] = std::clamp(sanitize(src[3]), 0.f, 1.f);
-            for (int c = 0; c < 3; ++c) {
-                const float v = sanitize(src[c]);
-                dst[c] = premult ? (dst[3] > 1e-6f ? v / dst[3] : 0.f) : v;
-            }
+        if (k == 0) {
+            centre = frames++;
+            pixels.resize(pixels.size() + frameFloats);
+            convertFrame(source, premult, pixels.data() + pixels.size() - frameFloats, width, height, effect);
+            continue;
+        }
+        const double t = time + k;
+        if (haveRange && (t < first || t > last)) continue;
+        try {
+            Image neighbour(inst.source, t);  // released at the end of this block on every path
+            if (neighbour.bounds != source.bounds || isPremultiplied(neighbour) != premult) continue;
+            pixels.resize(pixels.size() + frameFloats);
+            convertFrame(neighbour, premult, pixels.data() + pixels.size() - frameFloats, width, height, effect);
+            ++frames;
+        } catch (const Cancelled&) { throw;
+        } catch (const std::bad_alloc&) { throw;
+        } catch (const std::exception&) {
+            // Unavailable or incompatible neighbour: key with the frames we have.
+            // (convertFrame cannot throw anything but Cancelled, so no partial frame is kept.)
         }
     }
     // Exact source comparison avoids stale results on upstream grade changes.
     // One frame only: bounded memory, independent of timeline duration.
     // Every keying parameter is part of the key; only the View mode is applied locally.
     if (!inst.havePrevious || pixels != inst.previous || width != inst.width || height != inst.height ||
+        frames != inst.previousFrames || centre != inst.previousCentre ||
         !(kp == inst.previousParams) || path != inst.previousSocket) {
-        auto result = infer(inst, path, pixels, width, height, kp);
+        auto result = infer(inst, path, pixels, width, height, kp, frames, centre);
         inst.result = std::move(result); inst.previous = std::move(pixels);
+        inst.previousFrames = frames; inst.previousCentre = centre;
         inst.width = width; inst.height = height; inst.previousParams = kp;
         inst.previousSocket = path; inst.havePrevious = true;
     }
@@ -320,7 +395,7 @@ OfxStatus describe(OfxImageEffectHandle effect) {
     str(p, kOfxImageEffectPluginPropGrouping, "Keyer");
     // Optional OFX 1.2 metadata: Resolve's bundled wrapper likewise ignores
     // unsupported-description errors. Essential rendering properties stay strict.
-    props->propSetString(p, kOfxPropPluginDescription, 0, "Experimental single-frame keyer. Start Resolve engine in the CorridorKey desktop UI. Use the GUI queue for temporal keying and hints.");
+    props->propSetString(p, kOfxPropPluginDescription, 0, "Experimental keyer, single frame by default with optional temporal context. Start Resolve engine in the CorridorKey desktop UI. Use the GUI queue for long clips and hints.");
     str(p, kOfxImageEffectPropSupportedContexts, kOfxImageEffectContextFilter);
     str(p, kOfxImageEffectPropSupportedContexts, kOfxImageEffectContextGeneral, 1);
     str(p, kOfxImageEffectPropSupportedPixelDepths, kOfxBitDepthFloat);
@@ -328,7 +403,9 @@ OfxStatus describe(OfxImageEffectHandle effect) {
     integer(p, kOfxImageEffectPluginPropHostFrameThreading, 0);
     integer(p, kOfxImageEffectPropSupportsTiles, 0);
     integer(p, kOfxImageEffectPropSupportsMultiResolution, 0);
-    integer(p, kOfxImageEffectPropTemporalClipAccess, 0);
+    // Needed to read neighbouring frames for "Temporal context". With the
+    // parameter Off the plugin asks the host only for the current frame.
+    integer(p, kOfxImageEffectPropTemporalClipAccess, 1);
     return kOfxStatOK;
 }
 OfxStatus describeContext(OfxImageEffectHandle effect) {
@@ -378,6 +455,13 @@ OfxStatus describeContext(OfxImageEffectHandle effect) {
     p = define(kOfxParamTypeBoolean, "lowMemory", "Low GPU memory");
     str(p, kOfxParamPropHint, "Offload model stages to the CPU between phases. Slower; only needed when the GPU runs out of memory.");
     integer(p, kOfxParamPropDefault, 0);
+    p = define(kOfxParamTypeChoice, "temporal", "Temporal context");
+    str(p, kOfxParamPropChoiceOption, "Off");
+    str(p, kOfxParamPropChoiceOption, "3 frames", 1);
+    str(p, kOfxParamPropChoiceOption, "5 frames", 2);
+    str(p, kOfxParamPropChoiceOption, "9 frames", 3);
+    str(p, kOfxParamPropHint, "Gives the model neighbouring frames for steadier mattes. Each output frame costs roughly as many model frames as the window size (3, 5 or 9 times slower than Off) and more GPU memory. Off keys every frame alone.");
+    integer(p, kOfxParamPropDefault, 0);
     p = define(kOfxParamTypeString, "socket", "Engine socket");
     str(p, kOfxParamPropDefault, defaultSocket().c_str());
     integer(p, kOfxParamPropAnimates, 0);
@@ -385,7 +469,7 @@ OfxStatus describeContext(OfxImageEffectHandle effect) {
     integer(p, kOfxParamPropEvaluateOnChange, 1);
     p = define(kOfxParamTypePage, "controls", "CorridorKey");
     int index = 0;
-    for (const char* name : {"output", "colour", "despill", "despillColour", "despillMethod", "resolution", "lowMemory", "socket", "refresh"}) str(p, kOfxParamPropPageChild, name, index++);
+    for (const char* name : {"output", "colour", "despill", "despillColour", "despillMethod", "resolution", "temporal", "lowMemory", "socket", "refresh"}) str(p, kOfxParamPropPageChild, name, index++);
     return kOfxStatOK;
 }
 OfxStatus create(OfxImageEffectHandle effect) {
@@ -401,6 +485,7 @@ OfxStatus create(OfxImageEffectHandle effect) {
     check(params->paramGetHandle(set, "despillColour", &inst->despillColour, nullptr));
     check(params->paramGetHandle(set, "despillMethod", &inst->despillMethod, nullptr));
     check(params->paramGetHandle(set, "lowMemory", &inst->lowMemory, nullptr));
+    check(params->paramGetHandle(set, "temporal", &inst->temporal, nullptr));
     OfxPropertySetHandle p; check(effects->getPropertySet(effect, &p));
     check(props->propSetPointer(p, kOfxPropInstanceData, 0, inst.get())); inst.release();
     return kOfxStatOK;
@@ -426,6 +511,18 @@ OfxStatus entry(const char* action, const void* handle, OfxPropertySetHandle in,
             return kOfxStatOK;
         }
         if (!std::strcmp(action, kOfxImageEffectActionRender)) return render(effect, in);
+        if (!std::strcmp(action, kOfxImageEffectActionGetFramesNeeded)) {
+            auto& inst = *instance(effect);
+            double time = 0; check(props->propGetDouble(in, kOfxPropTime, 0, &time));
+            const int radius = temporalRadius(inst, time);
+            double first = time - radius, last = time + radius, a = 0, b = 0;
+            if (radius && sourceRange(inst, a, b)) { first = std::max(first, a); last = std::min(last, b); }
+            // Never ask for less than the current frame, even if it lies outside the reported range.
+            first = std::min(first, time); last = std::max(last, time);
+            check(props->propSetDouble(out, "OfxImageClipPropFrameRange_Source", 0, first));
+            check(props->propSetDouble(out, "OfxImageClipPropFrameRange_Source", 1, last));
+            return kOfxStatOK;
+        }
         if (!std::strcmp(action, kOfxImageEffectActionGetClipPreferences)) {
             str(out, kOfxImageEffectPropPreMultiplication, kOfxImagePreMultiplied); return kOfxStatOK;
         }
@@ -433,6 +530,7 @@ OfxStatus entry(const char* action, const void* handle, OfxPropertySetHandle in,
             if (getstr(in, kOfxPropName) == "refresh") {
                 auto* inst = instance(effect); std::lock_guard<std::mutex> lock(inst->mutex);
                 inst->previous.clear(); inst->result.clear(); inst->havePrevious = false;
+                inst->previousFrames = 1; inst->previousCentre = 0;
             }
             return kOfxStatReplyDefault;
         }

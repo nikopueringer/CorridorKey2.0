@@ -13,7 +13,7 @@ import time
 import numpy as np
 import pytest
 
-from ofx.protocol import (LINEAR, REQUEST_MAGIC_V1, REQUEST_MAGIC_V2, REQUEST_V1, REQUEST_V2,
+from ofx.protocol import (REQUEST_MAGIC_V3, REQUEST_V3, LINEAR, REQUEST_MAGIC_V1, REQUEST_MAGIC_V2, REQUEST_V1, REQUEST_V2,
                           RESPONSE, RESPONSE_MAGIC, receive)
 from ofx.worker import FrameKeyer, sanitize, serve
 
@@ -27,11 +27,14 @@ class FakeEngine:
         self.started = Path(started)
 
     def key(self, pixels, linear: bool, despill: float, cancelled=lambda: False, *,
-            model_scale=1.0, low_memory=False, color="auto", method="average"):
+            model_scale=1.0, low_memory=False, color="auto", method="average",
+            context=None, centre=0):
         marker = int(pixels[0, 0, 0])
+        extra = "" if context is None else (
+            ",ctx=" + "/".join(str(int(f[0, 0, 0])) for f in context) + f",centre={centre}")
         with self.calls.open("a") as stream:
             stream.write(f"{marker},{int(linear)},{despill},{model_scale},{int(low_memory)},"
-                         f"{color},{method}\n")
+                         f"{color},{method}{extra}\n")
             stream.flush()
             os.fsync(stream.fileno())
         if marker == 1:
@@ -213,15 +216,37 @@ def test_v1_and_v2_requests_reach_engine_with_expected_options(worker):
     assert proc.is_alive()
 
 
+def test_v3_request_delivers_all_frames_and_centre_to_engine(worker):
+    path, calls, release, started, proc = worker
+    frames = [np.full((1, 1, 4), m, dtype="<f4") for m in (4, 5, 6)]
+    sock = connect(path)
+    sock.sendall(REQUEST_V3.pack(REQUEST_MAGIC_V3, 1, 1, 4, LINEAR, 0.25, 16, 1.0, 0, 0, 3, 1)
+                 + b"".join(f.tobytes() for f in frames))
+    status, result = get_response(sock)
+    sock.close()
+    assert status == 0
+    np.testing.assert_array_equal(result, frames[1])  # centre frame only
+    assert calls.read_text().splitlines() == ["5,1,0.25,1.0,0,auto,average,ctx=4/5/6,centre=1"]
+    # An oversize window is rejected with a clear error and the worker survives.
+    bad = connect(path)
+    bad.sendall(REQUEST_V3.pack(REQUEST_MAGIC_V3, 8192, 8192, 4, 0, 0.25, 2 ** 30, 1.0, 0, 0, 3, 1))
+    status, message = get_response(bad)
+    bad.close()
+    assert status == 1 and "total pixels" in message
+    assert proc.is_alive()
+
+
 class CountingKeyer(FrameKeyer):
     """Fake model: counts inference calls; fg = 1.2 * (0.2, 0.8, 0.1), alpha 0.6."""
 
     def __init__(self):
         super().__init__()
         self.inferences = 0
+        self.windows = []
 
-    def _infer(self, pixels, linear, model_scale, low_memory, cancelled):
+    def _infer(self, pixels, linear, model_scale, low_memory, cancelled, context=None, centre=0):
         self.inferences += 1
+        self.windows.append((None if context is None else [float(f[0, 0, 0]) for f in context], centre))
         out = np.empty(pixels.shape, dtype="<f4")
         out[:, :, :3] = np.array([0.2, 0.8, 0.1], dtype="<f4")
         out[:, :, 3] = 0.6
@@ -351,3 +376,70 @@ def test_scratch_override(tmp_path, monkeypatch):
     monkeypatch.setenv("CORRIDORKEY_OFX_SCRATCH", str(tmp_path / "missing"))
     with pytest.raises(RuntimeError):
         scratch_parent()
+
+
+def window(*values, size=(6, 8)):
+    frames = []
+    for v in values:
+        f = make_pixels(1)
+        f[0, 0, 0] = v
+        frames.append(f)
+    return frames
+
+
+def test_temporal_key_passes_all_frames_and_centre_to_infer():
+    keyer = CountingKeyer()
+    frames = window(0.1, 0.2, 0.3)
+    keyer.key(frames[1], True, 0.5, context=frames, centre=1)
+    assert keyer.windows == [([pytest.approx(0.1), pytest.approx(0.2), pytest.approx(0.3)], 1)]
+    # Single-frame calls never receive context.
+    keyer.key(make_pixels(5), True, 0.5)
+    assert keyer.windows[-1] == (None, 0)
+
+
+def test_temporal_cache_key_covers_every_frame_centre_and_params():
+    keyer = CountingKeyer()
+    a, b, c = window(0.1, 0.2, 0.3)
+    keyer.key(b, True, 0.5, context=[a, b, c], centre=1)
+    keyer.key(b, True, 0.9, context=[a, b, c], centre=1, color="blue")  # despill only: cached
+    assert keyer.inferences == 1
+    keyer.key(b, True, 0.5, context=[a, b, c], centre=1)
+    assert keyer.inferences == 1
+    c2 = c.copy()
+    c2[1, 1, 1] += 0.01
+    keyer.key(b, True, 0.5, context=[a, b, c2], centre=1)            # neighbour changed
+    assert keyer.inferences == 2
+    keyer.key(b, True, 0.5, context=[a, b], centre=1)                # window size changed
+    assert keyer.inferences == 3
+    keyer.key(b, True, 0.5, context=[b, c], centre=0)                # centre index changed
+    assert keyer.inferences == 4
+    keyer.key(b, False, 0.5, context=[a, b, c], centre=1)            # transfer
+    keyer.key(b, True, 0.5, context=[a, b, c], centre=1, model_scale=0.5)
+    keyer.key(b, True, 0.5, context=[a, b, c], centre=1, low_memory=True)
+    assert keyer.inferences == 7
+    keyer.key(b, True, 0.5)                                          # single frame is distinct
+    assert keyer.inferences == 8
+
+
+def test_temporal_context_is_sanitized_and_validated():
+    seen = []
+
+    class Spy(CountingKeyer):
+        def _infer(self, pixels, *args, **kw):
+            seen.append([np.array(f) for f in kw["context"]])
+            return super()._infer(pixels, *args, **kw)
+
+    a, b, c = window(0.1, 0.2, 0.3)
+    a[0, 0] = [np.nan, np.inf, -np.inf, 0.5]
+    assert np.isfinite(Spy().key(b, True, 0.5, context=[a, b, c], centre=1)).all()
+    np.testing.assert_array_equal(seen[0][0][0, 0], [0.0, 65504.0, -65504.0, 0.5])
+    keyer = CountingKeyer()
+    with pytest.raises(ValueError):
+        keyer.key(b, True, 0.5, context=[a, b], centre=2)
+    with pytest.raises(ValueError):
+        keyer.key(b, True, 0.5, context=[a, c], centre=0)  # centre is not the keyed frame
+    with pytest.raises(ValueError):
+        keyer.key(b, True, 0.5, context=[a, b[:3]], centre=0)
+    with pytest.raises(ValueError):
+        keyer.key(b, True, 0.5, context=[b] * 10, centre=0)
+    assert keyer.inferences == 0

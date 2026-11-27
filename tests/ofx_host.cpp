@@ -44,7 +44,11 @@ OfxPropertySuiteV1 ps{}; OfxImageEffectSuiteV1 es{}; OfxParameterSuiteV1 as{}; O
 struct Param { Property property; std::string type; };
 struct Clip { Property property, image; std::vector<float> pixels; };
 struct Effect { Property property; std::map<std::string, Clip> clips; std::map<std::string, Param> params; };
-std::atomic<int> releases{0}, abortRender{0}; std::string lastError;
+std::atomic<int> releases{0}, fetched{0}, abortRender{0}; std::string lastError;
+// Optional time-dependent Source frames for temporal tests. A time listed in
+// failTimes fails to fetch; reaching abortAtTime raises the abort flag.
+Clip* timedSource = nullptr; std::map<int, Clip> timedFrames; std::vector<int> failTimes, fetchLog;
+int abortAtTime = -1000;
 OfxPropertySetHandle ph(Property& p) { return reinterpret_cast<OfxPropertySetHandle>(&p); }
 void init() {
     ps.propSetInt=[](auto h,const char* n,int i,int v){return set(prop(h).i,n,i,v);};
@@ -66,7 +70,16 @@ void init() {
     es.getParamSet=[](auto h,OfxParamSetHandle* p){*p=reinterpret_cast<OfxParamSetHandle>(h);return kOfxStatOK;};
     es.clipDefine=[](auto h,const char* n,OfxPropertySetHandle* p){*p=ph(reinterpret_cast<Effect*>(h)->clips[n].property);return kOfxStatOK;};
     es.clipGetHandle=[](auto h,const char* n,OfxImageClipHandle* c,OfxPropertySetHandle* p){auto& clip=reinterpret_cast<Effect*>(h)->clips[n];*c=reinterpret_cast<OfxImageClipHandle>(&clip);if(p)*p=ph(clip.property);return kOfxStatOK;};
-    es.clipGetImage=[](auto c,double,const OfxRectD*,OfxPropertySetHandle* p){*p=ph(reinterpret_cast<Clip*>(c)->image);return kOfxStatOK;};
+    es.clipGetPropertySet=[](auto c,OfxPropertySetHandle* p){*p=ph(reinterpret_cast<Clip*>(c)->property);return kOfxStatOK;};
+    es.clipGetImage=[](auto c,double time,const OfxRectD*,OfxPropertySetHandle* p){
+        auto* clip=reinterpret_cast<Clip*>(c);const int t=int(std::lround(time));
+        if(clip==timedSource){
+            fetchLog.push_back(t);
+            for(int f:failTimes)if(f==t){*p=nullptr;return kOfxStatFailed;}
+            auto it=timedFrames.find(t);if(it!=timedFrames.end())clip=&it->second;
+            if(t==abortAtTime)abortRender=1;
+        }
+        ++fetched;*p=ph(clip->image);return kOfxStatOK;};
     es.clipReleaseImage=[](OfxPropertySetHandle){++releases;return kOfxStatOK;};
     es.abort=[](OfxImageEffectHandle){return abortRender.load();};
     as.paramDefine=[](auto h,const char* t,const char* n,OfxPropertySetHandle* p){auto& a=reinterpret_cast<Effect*>(h)->params[n];a.type=t;*p=ph(a.property);return kOfxStatOK;};
@@ -201,6 +214,92 @@ int main(int argc,char** argv) {
     assert(lastError.find("progressive")!=std::string::npos);assert(releases==18);
     in.s.erase(kOfxImageEffectPropFieldToRender);
     abortRender=1;assert(call(kOfxImageEffectActionRender,&effect,&in)==kOfxStatOK);abortRender=0;
+    // ---- Temporal context ------------------------------------------------
+    assert(effect.property.i[kOfxImageEffectPropTemporalClipAccess][0]==1);
+    assert(effect.params["temporal"].type==kOfxParamTypeChoice && effect.params["temporal"].property.i[kOfxParamPropDefault][0]==0);
+    assert(effect.params["temporal"].property.s[kOfxParamPropChoiceOption].size()==4);
+    assert(effect.params["temporal"].property.s[kOfxParamPropHint][0].find("as many model frames as the window size")!=std::string::npos);
+    effect.params["output"].property.i[kOfxParamPropDefault]={0};
+    src.property.d[kOfxImageEffectPropFrameRange]={0,10};timedSource=&src;
+    auto setMarker=[&](int t,int value){
+        auto& c=timedFrames[t];if(c.pixels.empty())image(c);
+        for(int row=0;row<2;row++)for(int x=0;x<2;x++){auto q=c.pixels.data()+row*12+x*4;q[0]=value/100.f;q[1]=0.05f;q[2]=0.025f;q[3]=1.f;}
+    };
+    for(int t=0;t<=10;t++)setMarker(t,t);
+    struct Expect{bool v3;uint32_t n,centre;std::vector<int> markers;};
+    std::vector<Expect> expected={
+        {true,3,1,{4,5,6}},      // A: radius 1
+        {true,3,1,{4,5,60}},     // C: a neighbour changed
+        {true,3,0,{0,1,2}},      // D: clamped at the first frame
+        {true,2,1,{4,5}},        // E: neighbour fetch failed
+        {true,2,0,{5,60}},       // F: neighbour with other bounds skipped
+        {false,1,0,{5}},         // H: Off sends protocol v2
+        {true,9,4,{1,2,3,4,5,60,7,8,9}}, // I: radius 4
+        {true,3,2,{8,9,10}},     // clamped at the last frame
+    };
+    std::string path2="/tmp/ck-ofx-test-t-"+std::to_string(getpid())+".sock";
+    effect.params["socket"].property.s[kOfxParamPropDefault]={path2};
+    int listener2=socket(AF_UNIX,SOCK_STREAM,0);assert(listener2>=0);
+#if defined(__APPLE__)
+    assert(setsockopt(listener2,SOL_SOCKET,SO_NOSIGPIPE,&noSigPipe,sizeof(noSigPipe))==0);
+#endif
+    sockaddr_un addr2{};addr2.sun_family=AF_UNIX;strcpy(addr2.sun_path,path2.c_str());
+#if defined(__APPLE__)
+    addr2.sun_len=static_cast<decltype(addr2.sun_len)>(offsetof(sockaddr_un,sun_path)+path2.size()+1);
+#endif
+    unlink(path2.c_str());assert(bind(listener2,(sockaddr*)&addr2,sizeof(addr2))==0);assert(listen(listener2,1)==0);
+    std::atomic<int> temporalRequests{0};
+    std::thread server2([&]{
+      for(auto& want:expected){
+        int c=accept(listener2,nullptr,nullptr);assert(c>=0);
+        char header[52];exact(c,header,44);
+        assert(!memcmp(header,want.v3?"CK2REQ03":"CK2REQ02",8));
+        uint32_t frames=1,centre=0,bytes;memcpy(&bytes,header+28,4);assert(bytes==64); // one frame
+        if(want.v3){exact(c,header+44,8);memcpy(&frames,header+44,4);memcpy(&centre,header+48,4);}
+        assert(frames==want.n && centre==want.centre && frames==want.markers.size());
+        std::vector<float> all(size_t(bytes/4)*frames);exact(c,all.data(),bytes*frames);
+        for(uint32_t f=0;f<frames;f++)assert(int(std::lround(all[size_t(f)*bytes/4]*100))==want.markers[f]);
+        ++temporalRequests;
+        char response[16];memcpy(response,"CK2RES01",8);uint32_t status=0;memcpy(response+8,&status,4);memcpy(response+12,&bytes,4);
+        std::vector<float> out(all.begin()+size_t(centre)*bytes/4,all.begin()+size_t(centre+1)*bytes/4);
+        for(size_t i=3;i<out.size();i+=4)out[i]=0.25f;
+        exact(c,response,16,true);exact(c,out.data(),bytes,true);close(c);
+      }
+    });
+    auto choose=[&](int v){effect.params["temporal"].property.i[kOfxParamPropDefault]={v};};
+    auto renderAt=[&](double t){in.d[kOfxPropTime]={t};fetchLog.clear();return call(kOfxImageEffectActionRender,&effect,&in);};
+    // GetFramesNeeded: [t,t] when Off, else the window clamped to the clip.
+    auto needed=[&](double t){Property a,b;a.d[kOfxPropTime]={t};
+        assert(call(kOfxImageEffectActionGetFramesNeeded,&effect,&a,&b)==kOfxStatOK);
+        auto& r=b.d["OfxImageClipPropFrameRange_Source"];assert(r.size()==2);return std::make_pair(r[0],r[1]);};
+    choose(0);assert(needed(5)==std::make_pair(5.0,5.0));
+    choose(2);assert(needed(5)==std::make_pair(3.0,7.0));assert(needed(1)==std::make_pair(0.0,3.0));
+    choose(3);assert(needed(10)==std::make_pair(6.0,10.0));
+    choose(1);
+    const int beforeFetched=fetched,beforeReleased=releases;
+    assert(renderAt(5)==kOfxStatOK);assert(temporalRequests==1);                  // A
+    assert((fetchLog==std::vector<int>{5,4,6}));
+    assert(dst.pixels[3]==0.25f);
+    assert(renderAt(5)==kOfxStatOK);assert(temporalRequests==1);                  // B: exact cache hit
+    setMarker(6,60);assert(renderAt(5)==kOfxStatOK);assert(temporalRequests==2);  // C
+    choose(2);assert(renderAt(0)==kOfxStatOK);assert(temporalRequests==3);        // D
+    assert((fetchLog==std::vector<int>{0,1,2}));                                  // out-of-range times never fetched
+    choose(1);failTimes={6};assert(renderAt(5)==kOfxStatOK);assert(temporalRequests==4);failTimes.clear(); // E
+    auto savedBounds=timedFrames[4].image.i[kOfxImagePropBounds];
+    timedFrames[4].image.i[kOfxImagePropBounds]={7,11,10,13};
+    assert(renderAt(5)==kOfxStatOK);assert(temporalRequests==5);                  // F
+    timedFrames[4].image.i[kOfxImagePropBounds]=savedBounds;
+    // G: abort between fetches releases every handle and sends nothing.
+    {const int f0=fetched,r0=releases;abortAtTime=4;
+     assert(renderAt(5)==kOfxStatOK);abortAtTime=-1000;abortRender=0;
+     assert(temporalRequests==5 && fetched-f0>=2 && fetched-f0==releases-r0);}
+    choose(0);assert(renderAt(5)==kOfxStatOK);assert(temporalRequests==6);        // H
+    assert((fetchLog==std::vector<int>{5}));                                      // Off fetches no neighbours
+    choose(3);assert(renderAt(5)==kOfxStatOK);assert(temporalRequests==7);        // I
+    assert(renderAt(5)==kOfxStatOK);assert(temporalRequests==7);
+    choose(2);assert(renderAt(10)==kOfxStatOK);assert(temporalRequests==8);      // clamped at the last frame
+    server2.join();close(listener2);unlink(path2.c_str());
+    assert(fetched-beforeFetched==releases-beforeReleased);
     Property prefs;assert(call(kOfxImageEffectActionGetClipPreferences,&effect,nullptr,&prefs)==kOfxStatOK);
     assert(prefs.s[kOfxImageEffectPropPreMultiplication][0]==kOfxImagePreMultiplied);
     assert(call(kOfxActionDestroyInstance,&effect)==kOfxStatOK);assert(call(kOfxActionUnload)==kOfxStatOK);

@@ -8,6 +8,12 @@ despill_method/u32 (0 average, 1 max, 2 min), then RGBA float32 pixels.
 Request v1 (32 bytes, magic CK2REQ01) stops after payload_bytes. It keeps its
 old meaning: model_scale 1.0, green/average despill, low-memory mode, and only
 the LINEAR flag.
+Request v3 (52 bytes, magic CK2REQ03) is sent only for temporal requests: the
+v2 fields, then frame_count/u32 (1..9) and centre/u32 (< frame_count).
+payload_bytes is the size of ONE frame (a u32 cannot hold nine large frames);
+frame_count frames of identical width/height/format follow, centre included,
+in time order. Each frame obeys the per-frame limit below and
+frame_count*width*height may not exceed MAX_TOTAL_PIXELS.
 Response: magic[8], status/u32, payload_bytes/u32, then pixels or UTF-8 error.
 Frames are limited to 8192 per side and 8192*8192 pixels (1 GiB of payload,
 which fits the u32 length field).
@@ -27,11 +33,15 @@ from functools import lru_cache
 
 REQUEST_V1 = struct.Struct("<8sIIIIfI")
 REQUEST_V2 = struct.Struct("<8sIIIIfIfII")
+REQUEST_V3 = struct.Struct("<8sIIIIfIfIIII")
 REQUEST = REQUEST_V2
 RESPONSE = struct.Struct("<8sII")
 REQUEST_MAGIC_V1 = b"CK2REQ01"
 REQUEST_MAGIC_V2 = b"CK2REQ02"
+REQUEST_MAGIC_V3 = b"CK2REQ03"
 REQUEST_MAGIC = REQUEST_MAGIC_V2
+MAX_FRAMES = 9
+MAX_TOTAL_PIXELS = MAX_FRAMES * 4096 * 4096
 RESPONSE_MAGIC = b"CK2RES01"
 MAX_SIDE = 8192
 MAX_PIXELS = MAX_SIDE * MAX_SIDE
@@ -106,12 +116,20 @@ class Request:
     model_scale: float = 1.0
     color: str = "green"
     method: str = "average"
+    frames: int = 1    # v3 only: frames in the temporal window (centre included)
+    centre: int = 0    # v3 only: index of the frame to key
+
+    @property
+    def temporal(self) -> bool:
+        return self.frames > 1
 
 
 def read_request_header(sock: socket.socket) -> bytes:
-    """Read a complete v1 or v2 header, choosing the length from the magic."""
+    """Read a complete v1, v2 or v3 header, choosing the length from the magic."""
     magic = receive(sock, 8)
-    if magic == REQUEST_MAGIC_V2:
+    if magic == REQUEST_MAGIC_V3:
+        size = REQUEST_V3.size
+    elif magic == REQUEST_MAGIC_V2:
         size = REQUEST_V2.size
     elif magic == REQUEST_MAGIC_V1:
         size = REQUEST_V1.size
@@ -122,9 +140,18 @@ def read_request_header(sock: socket.socket) -> bytes:
 
 def parse_request(header: bytes) -> Request:
     magic = bytes(header[:8])
-    if magic == REQUEST_MAGIC_V2 and len(header) == REQUEST_V2.size:
-        (_, width, height, channels, flags, despill, size,
-         scale, color, method) = REQUEST_V2.unpack(header)
+    frames, centre = 1, 0
+    if magic in (REQUEST_MAGIC_V2, REQUEST_MAGIC_V3) and len(header) == (
+            REQUEST_V3.size if magic == REQUEST_MAGIC_V3 else REQUEST_V2.size):
+        if magic == REQUEST_MAGIC_V3:
+            (_, width, height, channels, flags, despill, size,
+             scale, color, method, frames, centre) = REQUEST_V3.unpack(header)
+            if not 1 <= frames <= MAX_FRAMES or centre >= frames:
+                raise ValueError(
+                    f"Temporal window must have 1..{MAX_FRAMES} frames and a centre inside it")
+        else:
+            (_, width, height, channels, flags, despill, size,
+             scale, color, method) = REQUEST_V2.unpack(header)
         allowed = LINEAR | LOW_MEMORY
         if color >= len(COLOR_CODES) or method >= len(METHOD_CODES):
             raise ValueError("Unsupported despill colour or method")
@@ -147,8 +174,12 @@ def parse_request(header: bytes) -> Request:
         raise ValueError("Invalid RGBA payload length")
     if not math.isfinite(despill) or not 0 <= despill <= 1:
         raise ValueError("Despill must be between zero and one")
+    if frames * width * height > MAX_TOTAL_PIXELS:
+        raise ValueError(
+            f"Temporal window exceeds the supported limit of {MAX_TOTAL_PIXELS} total pixels "
+            f"({frames} frames of {width}x{height}); use fewer frames or a smaller frame")
     return Request(width, height, bool(flags & LINEAR), bool(flags & LOW_MEMORY),
-                   despill, size, scale, color_name, method_name)
+                   despill, size, scale, color_name, method_name, frames, centre)
 
 
 def send_error(sock: socket.socket, error: Exception) -> None:
