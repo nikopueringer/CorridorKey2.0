@@ -704,11 +704,12 @@ class MainWindow(QMainWindow):
         self.engine_button.setEnabled(False)
         self._counts.clear()
         self.loader.release()
-        self.settings.setEnabled(False)
         self.run_button.setEnabled(False)
         self.import_queue_button.setEnabled(False)
         self.stop_button.setEnabled(True)
-        self.runner.start(self.queue.next_queued, self.settings.defaults())
+        # Settings stay editable while rendering; each clip reads the current
+        # defaults when it starts and a running clip's own settings are locked.
+        self.runner.start(self.queue.next_queued, self.settings.defaults)
 
     def _on_clip_started(self, clip: Clip) -> None:
         if clip in self.queue.selected_clips():
@@ -744,7 +745,6 @@ class MainWindow(QMainWindow):
             if self.engine.proc is None:
                 self.log.appendPlainText("Restarting the OFX engine.")
                 self.engine.start()
-        self.settings.setEnabled(True)
         self.run_button.setEnabled(True)
         self.import_queue_button.setEnabled(True)
         self.stop_button.setEnabled(False)

@@ -81,10 +81,13 @@ class QueueRunner(QObject):
     def is_running(self) -> bool:
         return self._proc is not None
 
-    def start(self, next_clip: Callable[[], Clip | None], settings: JobSettings) -> None:
+    def start(self, next_clip: Callable[[], Clip | None],
+              settings: JobSettings | Callable[[], JobSettings]) -> None:
         """Run clips until next_clip() returns None. ``settings`` holds the app-level
         fields (scratch and output folders) and the fallback for clips without their
-        own; each clip's own settings are resolved when that clip starts."""
+        own; each clip's own settings are resolved when that clip starts. Pass a
+        callable to read the current defaults at each clip start, so edits made while
+        the queue runs reach the clips that have not started yet."""
         if self._proc is not None:
             return
         self._next_clip = next_clip
@@ -130,7 +133,8 @@ class QueueRunner(QObject):
         self._stage2_sample = None
         self._phase = "Starting Python"
         self._timing_timer.start()
-        job = resolve_settings(clip.settings, self._settings)
+        defaults = self._settings() if callable(self._settings) else self._settings
+        job = resolve_settings(clip.settings, defaults)
         clip.output_dir = output_dir_for(clip, job.output_parent)
         # Each job owns its scratch files; stopping it must not delete files
         # belonging to another UI or CLI run with the same clip name.

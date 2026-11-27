@@ -373,14 +373,16 @@ class SettingsPanel(QScrollArea):
         editable = self.editable_targets()
         frozen = bool(clips) and not editable
         self._sections.setEnabled(not frozen)
-        self.copy_all_button.setEnabled(not frozen)
+        # Copy to all and Set as defaults only read the shown settings, so they
+        # stay usable while the selected clip renders; Reset would change nothing.
+        self.copy_all_button.setEnabled(True)
         self.reset_button.setEnabled(not frozen)
-        self.make_default_button.setEnabled(not frozen)
+        self.make_default_button.setEnabled(True)
         if not clips:
             text = "Defaults for new clips"
         elif frozen:
-            text = (f"{clips[0].name} is running; its settings are locked." if len(clips) == 1
-                    else f"{len(clips)} clips are running; their settings are locked.")
+            text = ("Rendering \u2014 settings are locked for this clip" if len(clips) == 1
+                    else f"Rendering \u2014 settings are locked for these {len(clips)} clips")
         elif len(clips) == 1:
             text = f"Editing {clips[0].name}"
         else:
