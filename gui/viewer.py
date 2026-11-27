@@ -4,7 +4,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 from typing import Callable
-from corridorkey.outputs import output_metadata
+from corridorkey.outputs import OutputSnapshot, list_takes, output_metadata
 from corridorkey.media_probe import positive_fps as _positive_fps
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QSizePolicy,
     QSlider,
     QToolButton,
@@ -244,11 +245,16 @@ class ImageView(QWidget):
 
 class ViewerPanel(QWidget):
     open_folder = Signal(object)  # Clip
+    restore_take_requested = Signal(object, object, str)  # Clip, output root, take id
 
     def __init__(self, loader: FrameLoader, parent=None):
         super().__init__(parent)
         self.loader = loader
         self._clip: Clip | None = None
+        self._takes: list[dict] = []
+        self._take_id: str | None = None   # None = the current render
+        self._current_outputs: dict[str, Path] = {}
+        self._output_root: Path | None = None
         self._paths: dict[str, Path] = {}
         self._view = "input"
         self._index = 0
@@ -368,6 +374,18 @@ class ViewerPanel(QWidget):
         self.folder_button.setToolTip("Open this clip's output folder")
         self.folder_button.clicked.connect(lambda: self._clip and self.open_folder.emit(self._clip))
         view_tools.addWidget(self.folder_button)
+        self.take_label = QLabel("Take")
+        self.take_label.setObjectName("subtle")
+        self.take_combo = QComboBox()
+        self.take_combo.setToolTip("Previous renders of this clip. Viewing a take is read-only.")
+        self.take_combo.activated.connect(self._on_take_activated)
+        self.take_button = QPushButton("Use this take")
+        self.take_button.setToolTip("Make this take the clip's current output. "
+                                    "The current render is kept as a take when takes are enabled.")
+        self.take_button.clicked.connect(self._on_use_take)
+        for widget in (self.take_label, self.take_combo, self.take_button):
+            widget.setVisible(False)
+            view_tools.addWidget(widget)
 
         self.play = self._icon_button("play", "Play / pause (Space)", self.toggle_play)
         transport = [self._icon_button("step-back", "Previous frame (←)", lambda: self.step(-1)),
@@ -433,11 +451,57 @@ class ViewerPanel(QWidget):
             self._compare_loader.shutdown()
             self._compare_loader = None
 
+    @staticmethod
+    def take_text(take: dict) -> str:
+        first = next(iter(take["outputs"].values()), None)
+        kind = ("" if first is None else "EXR" if first.name.endswith("_exr")
+                else first.suffix.lstrip(".").upper())
+        when = time.strftime("%d %b %H:%M", time.localtime(take.get("created") or 0))
+        return " · ".join(part for part in ("Take", when, kind) if part)
+
+    def _refresh_takes(self, clip: Clip | None, output_root: Path | None) -> dict | None:
+        """List the clip's takes into the combo; returns the take being viewed, if any."""
+        takes = []
+        if clip is not None and output_root is not None:
+            try:
+                takes = list_takes(output_root, clip.source, clip.name)
+            except Exception:
+                takes = []
+        self._takes = takes
+        take = next((t for t in takes if t["id"] == self._take_id), None)
+        if take is None:
+            self._take_id = None
+        self.take_combo.blockSignals(True)
+        self.take_combo.clear()
+        self.take_combo.addItem("Current", None)
+        for item in takes:
+            self.take_combo.addItem(self.take_text(item), item["id"])
+        self.take_combo.setCurrentIndex(0 if take is None else self.take_combo.findData(take["id"]))
+        self.take_combo.blockSignals(False)
+        for widget in (self.take_label, self.take_combo, self.take_button):
+            widget.setVisible(bool(takes))
+        self.take_button.setEnabled(take is not None)
+        return take
+
+    def _on_take_activated(self, _index: int) -> None:
+        self._take_id = self.take_combo.currentData()
+        if self._clip is not None:
+            self.set_clip(self._clip, self._current_outputs, self._output_root)
+
+    def _on_use_take(self) -> None:
+        if self._clip is not None and self._take_id and self._output_root is not None:
+            self.restore_take_requested.emit(self._clip, self._output_root, self._take_id)
+
+    def show_current_take(self) -> None:
+        """Go back to viewing the current render (after a restore)."""
+        self._take_id = None
+
     def set_clip(self, clip: Clip | None, outputs: dict[str, Path],
                  output_root: Path | None = None) -> None:
         """Show a clip. Calling it again for the same clip refreshes its outputs
         and keeps the frame and view."""
         if clip is not self._clip:
+            self._take_id = None
             self.stop()
             self._index = 0
             self._input_fps = None
@@ -445,6 +509,11 @@ class ViewerPanel(QWidget):
             self.image.set_compare_image(QImage())
             self._live_invalidate(request=False)
         self._clip = clip
+        self._current_outputs, self._output_root = outputs, output_root
+        take = self._refresh_takes(clip, output_root)
+        if take is not None:
+            # An older take: its files are read without the current manifest's revision guard.
+            outputs = OutputSnapshot(take["outputs"], take["metadata"], take["entries"])
         self._paths = {"input": clip.source, **outputs} if clip else {}
         self._input_profile = clip.input_color_space if clip else "legacy"
         self._output_profiles = {}
@@ -463,7 +532,7 @@ class ViewerPanel(QWidget):
                 key: _positive_fps(value.get("native_fps")) for key, value in entries.items()}
             for key, value in entries.items():
                 revision = value.get("revision") if isinstance(value, dict) else None
-                if not isinstance(revision, str) or not revision:
+                if take is not None or not isinstance(revision, str) or not revision:
                     continue
                 path = outputs.get(key)
                 root = output_root

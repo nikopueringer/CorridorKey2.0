@@ -34,6 +34,7 @@ class WriterConfig:
     pix_fmt: str = "yuv444p10le"
     bitrate: str | None = None
     threads: int = 2
+    keep_takes: int = 0  # previous renders kept as takes (0 = replace)
 
 
 class _QueuedWriter:

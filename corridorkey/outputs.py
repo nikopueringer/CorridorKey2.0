@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import time
 import uuid
 import sys
 
@@ -21,6 +22,8 @@ LEASE_FILE = ".lease"
 
 OWNER_FILE = ".corridorkey-source.json"
 LOCK_FILE = ".corridorkey.lock"
+TAKES_DIR = ".corridorkey-takes"
+TAKE_FILE = "take.json"
 GENERATIONS_DIR = ".corridorkey-renders"
 GENERATION_PREFIXES = {"renders", GENERATIONS_DIR}
 OUTPUT_SUFFIXES = {"alpha": "alpha", "fg": "fg", "cutout": "cutout",
@@ -349,12 +352,15 @@ def validate_output_revision(root: Path, clip_name: str, key: str, revision: str
 
 
 class OutputTransaction:
-    def __init__(self, root: Path, source: str | os.PathLike, clip_name: str):
+    def __init__(self, root: Path, source: str | os.PathLike, clip_name: str,
+                 keep_takes: int = 0):
         if not clip_name or Path(clip_name).name != clip_name or "\\" in clip_name:
             raise ValueError("Invalid clip name")
         self.root = Path(root).resolve()
         self.source = source_identity(source)
         self.clip_name = clip_name
+        self.keep_takes = max(0, int(keep_takes or 0))
+        self._exclude_takes: set[str] = set()
         try:
             stat = Path(source).stat()
             self.source_stat = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
@@ -392,7 +398,8 @@ class OutputTransaction:
         entries = manifest.get("outputs", {})
         if not entries:
             raise ValueError("No outputs were rendered")
-        published = dict(manifest, schema_version=3, source=self.source, transaction=self.token)
+        published = dict(manifest, schema_version=3, source=self.source, transaction=self.token,
+                          published_at=time.time())
         published["outputs"] = {}
         names = set()
         for key, entry in entries.items():
@@ -420,6 +427,10 @@ class OutputTransaction:
             if read_manifest(self.root / OWNER_FILE).get("id") != self.source["id"]:
                 raise ValueError("Output ownership changed before publication")
             previous = read_manifest(self.manifest_path)
+            try:
+                previous_mtime = self.manifest_path.stat().st_mtime
+            except OSError:
+                previous_mtime = None
             old_entries = previous.get("outputs", {})
             old_entries = old_entries if isinstance(old_entries, dict) else {}
             owned = set()
@@ -457,6 +468,8 @@ class OutputTransaction:
                         os.replace(self.stage / name, self.root / name)
                 _merge_manifest_locked(self.manifest_path, published)
                 self.committed = True
+                if self.keep_takes > 0:
+                    self._archive_take(previous, previous_mtime, items)
             except BaseException:
                 self._release_stage_lease()
                 _recover_stage_locked(self.root, self.stage)
@@ -472,6 +485,44 @@ class OutputTransaction:
                 except (OSError, ValueError):
                     pass
         return published
+
+    def _archive_take(self, previous: dict, previous_mtime, items: list) -> None:
+        """Keep the replaced render as a take. Best effort: never raises."""
+        try:
+            prev_token = previous.get("transaction")
+            old_entries = previous.get("outputs")
+            backup = self.stage / ".previous"
+            if (not isinstance(prev_token, str) or not prev_token or Path(prev_token).name != prev_token
+                    or not isinstance(old_entries, dict) or backup.is_symlink() or not backup.is_dir()):
+                return
+            backed_up = {i["name"] for i in items if i["old"] and _exists(backup / i["name"])}
+            kept = {k: dict(e) for k, e in old_entries.items()
+                    if isinstance(e, dict) and e.get("path") in backed_up and k in OUTPUT_SUFFIXES}
+            if not kept:
+                return
+            moved_names = sorted({e["path"] for e in kept.values()})
+            takes = self.root / TAKES_DIR
+            take_dir = takes / prev_token
+            if takes.is_symlink() or _exists(take_dir):
+                return
+            take_dir.mkdir(parents=True)
+            for name in moved_names:
+                os.replace(backup / name, take_dir / name)
+            created = previous.get("published_at")
+            if not isinstance(created, (int, float)):
+                created = previous_mtime if previous_mtime is not None else time.time()
+            meta = {k: v for k, v in previous.items()
+                    if k not in ("outputs", "source", "transaction", "schema_version")}
+            atomic_json(take_dir / TAKE_FILE, {
+                "id": prev_token, "clip": self.clip_name, "source": self.source["id"],
+                "created": created, "outputs": kept, "metadata": meta})
+            _prune_takes_locked(self.root, self.clip_name, self.source["id"], self.keep_takes,
+                                exclude=self._exclude_takes)
+        except Exception as exc:  # The new render is committed; fall back to deleting the backup.
+            try:
+                print(f"[WARNING] Could not keep previous take: {exc}", file=sys.stderr)
+            except (OSError, ValueError):
+                pass
 
     def abort(self) -> None:
         with output_lock(self.root):
@@ -578,3 +629,111 @@ def output_metadata(clip_name: str, outputs: dict[str, Path],
             global_metadata = metadata
             break
     return global_metadata, matched
+
+
+def _take_dirs(root: Path):
+    takes = Path(root) / TAKES_DIR
+    if takes.is_symlink() or not takes.is_dir():
+        return []
+    return [p for p in sorted(takes.iterdir()) if p.is_dir() and not p.is_symlink()]
+
+
+def _load_takes_locked(root: Path, source_id: str, clip_name: str) -> list[dict]:
+    found = []
+    for directory in _take_dirs(root):
+        info = read_manifest(directory / TAKE_FILE)
+        if (info.get("clip") != clip_name or info.get("source") != source_id
+                or info.get("id") != directory.name or not isinstance(info.get("outputs"), dict)):
+            continue
+        outputs = {}
+        for key, entry in info["outputs"].items():
+            try:
+                path = contained_path(directory, entry.get("path"))
+                _output_name(entry["path"], clip_name)
+                if key in OUTPUT_SUFFIXES and not path.is_symlink() and path.exists():
+                    outputs[key] = path
+            except (ValueError, OSError, AttributeError, KeyError):
+                continue
+        if not outputs:
+            continue
+        created = info.get("created")
+        found.append({"id": directory.name,
+                      "created": float(created) if isinstance(created, (int, float)) else 0.0,
+                      "outputs": outputs,
+                      "entries": {k: v for k, v in info["outputs"].items() if k in outputs},
+                      "metadata": info.get("metadata") if isinstance(info.get("metadata"), dict) else {}})
+    found.sort(key=lambda t: (t["created"], t["id"]), reverse=True)
+    return found
+
+
+def _prune_takes_locked(root: Path, clip_name: str, source_id: str, keep: int,
+                        exclude: set[str] = frozenset()) -> None:
+    takes = [t for t in _load_takes_locked(root, source_id, clip_name) if t["id"] not in exclude]
+    for take in takes[max(0, keep):]:
+        shutil.rmtree(Path(root) / TAKES_DIR / take["id"], ignore_errors=True)
+
+
+def list_takes(root: Path, source: str | os.PathLike, clip_name: str) -> list[dict]:
+    """Previous renders of a clip, newest first. Read-only; never exposes other sources."""
+    root = Path(root)
+    if not (root / TAKES_DIR).is_dir() or not (root / OWNER_FILE).exists():
+        return []
+    source_id = source_identity(source)["id"]
+    if read_manifest(root / OWNER_FILE).get("id") != source_id:
+        return []
+    try:
+        with output_lock(root, read_only=True):
+            return _load_takes_locked(root, source_id, clip_name)
+    except OSError:
+        return []
+
+
+def _link_or_copy(src, dst) -> None:
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def restore_take(root: Path, source: str | os.PathLike, clip_name: str, take_id: str,
+                 keep_takes: int = 0) -> dict:
+    """Publish a take as the current output; the current render becomes a take if keep_takes > 0."""
+    root = Path(root)
+    source_id = source_identity(source)["id"]
+    if not isinstance(take_id, str) or Path(take_id).name != take_id or not take_id:
+        raise ValueError("Invalid take id")
+    with output_lock(root, read_only=True):
+        if read_manifest(root / OWNER_FILE).get("id") != source_id:
+            raise ValueError("Output directory belongs to another source")
+        take = next((t for t in _load_takes_locked(root, source_id, clip_name)
+                     if t["id"] == take_id), None)
+    if take is None:
+        raise ValueError(f"Take not found: {take_id}")
+    tx = OutputTransaction(root, source, clip_name, keep_takes)
+    tx._exclude_takes.add(take_id)
+    try:
+        counts = []
+        for key, path in take["outputs"].items():
+            if path.is_dir():
+                shutil.copytree(path, tx.stage / path.name, copy_function=_link_or_copy)
+            else:
+                _link_or_copy(path, tx.stage / path.name)
+            counts.append(int(take["entries"][key].get("frame_count") or 0))
+        expected = max(counts) if counts else 0
+        if expected <= 0:
+            expected = max((len(list(p.glob("*.exr"))) for p in take["outputs"].values() if p.is_dir()),
+                           default=1)
+        manifest = {k: v for k, v in take["metadata"].items()
+                    if k not in ("published_at", "outputs")}
+        manifest["outputs"] = {k: dict(take["entries"][k]) for k in take["outputs"]}
+        published = tx.commit(manifest, expected)
+    except BaseException:
+        tx.abort()
+        raise
+    with output_lock(root):
+        shutil.rmtree(root / TAKES_DIR / take_id, ignore_errors=True)
+        try:
+            (root / TAKES_DIR).rmdir()
+        except OSError:
+            pass
+    return published

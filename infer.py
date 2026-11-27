@@ -150,6 +150,9 @@ def main():
                          "10-bit; pass yuv444p for 8-bit compatibility.")
     ap.add_argument("--bitrate", default=None)
     ap.add_argument("--ffmpeg_threads", type=int, default=2)
+    ap.add_argument("--keep_takes", type=int, default=0,
+                    help="Keep this many previous renders of the clip as takes (0-50) "
+                         "instead of deleting them when re-rendering. Default 0.")
     ap.add_argument("--stage2_batch", type=int, default=1,
                     help="Number of /1 output frames to run/render per stage-2 batch.")
     ap.add_argument("--exr_workers", type=int, default=None,
@@ -164,6 +167,8 @@ def main():
     ap.add_argument("--low_vram_full_attn_query_chunk_tokens", type=int,
                     default=2048)
     args = ap.parse_args()
+    if not 0 <= args.keep_takes <= 50:
+        ap.error("--keep_takes must be between 0 and 50")
 
     hann_chunk = args.hann_chunk if args.hann_chunk is not None else 80
     hann_stride = args.hann_stride if args.hann_stride is not None else max(1, hann_chunk // 2)
@@ -191,6 +196,7 @@ def main():
         pix_fmt=args.pix_fmt,
         bitrate=args.bitrate,
         threads=args.ffmpeg_threads,
+        keep_takes=args.keep_takes,
     )
     # With no explicit memory settings, pick them per clip from free GPU memory.
     auto_vram = args.hann_chunk is None and args.hann_stride is None and not args.low_vram

@@ -200,6 +200,15 @@ pink/green cast despite returning frames successfully. The app and CLI reject
 this known decoder error. Export those clips from Resolve as ProRes 4444 or EXR,
 or use the OFX effect within Resolve at a supported processing resolution.
 
+**Takes.** By default a new render replaces the previous one. Set **Keep previous
+takes** (Output folder section of the settings, default 3, 0 = off) and each
+re-render keeps the replaced outputs under `.corridorkey-takes/` in the clip's
+output folder, up to that many per clip (oldest are pruned). When a clip has
+takes the viewer shows a **Take** menu: pick one to look at it read-only, then
+**Use this take** to make it the current output again (the render it replaces
+becomes a take itself). Takes use extra disk space; the estimate line says when
+they are kept.
+
 ## Camera log inputs
 
 Each queued clip can select a camera transfer function and gamut. Mathematical
@@ -428,6 +437,13 @@ python infer.py \
 Performance note: each additional output requires more GPU rendering work and
 more ffmpeg encoding. For fastest normal use, keep the default `alpha fg`. Add
 `checker` or `cutout` for review renders.
+
+### Keeping previous takes
+
+`--keep_takes N` (0-50, default 0) keeps the last N renders of a clip that a new
+render replaces, in `<output_dir>/.corridorkey-takes/`, instead of deleting them.
+With the default 0 behaviour is unchanged. Only outputs that are re-rendered are
+moved aside, and takes can be viewed and restored in the desktop app.
 
 ### Despill Strength
 

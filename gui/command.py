@@ -23,7 +23,8 @@ DESPILL_METHODS = ("average", "max", "min")
 MODEL_SCALE_PRESETS = ((1.0, "Full"), (0.6667, "Two thirds (upscaled)"), (0.5, "Half (upscaled)"))
 MODEL_SCALE_RANGE = (0.25, 1.0)
 # App-level fields: shared by every clip, never stored per clip.
-GLOBAL_FIELDS = ("temp_dir", "output_parent")
+GLOBAL_FIELDS = ("temp_dir", "output_parent", "keep_takes")
+MAX_KEEP_TAKES = 10
 MAX_FRAME = 2**31 - 1
 
 
@@ -56,6 +57,7 @@ class JobSettings:
     num_frames: int = 0              # 0 = every frame
     start_mode: str = "begin"        # begin | middle | random_middle
     output_parent: str = ""          # "" = out_<clip> next to each clip
+    keep_takes: int = 3              # previous renders kept per clip (app-level, 0 = off)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -129,6 +131,8 @@ def infer_args(clip: Clip, s: JobSettings, output_dir: Path) -> list[str]:
             args.append("--low_vram")
         args += ["--hann_chunk", str(s.hann_chunk), "--hann_stride", str(s.hann_stride)]
     args += ["--temp_dir", s.temp_dir]
+    if s.keep_takes > 0:
+        args += ["--keep_takes", str(min(int(s.keep_takes), 50))]
     in_frame, out_frame = getattr(clip, "in_frame", None), getattr(clip, "out_frame", None)
     error = frame_range_error(in_frame, out_frame)
     if error:
@@ -160,7 +164,7 @@ def resolve_settings(clip_settings: JobSettings | None, defaults: JobSettings) -
     """The settings a clip runs with: its own, plus the app-level fields."""
     base = clip_settings if clip_settings is not None else defaults
     return replace(base, outputs=list(base.outputs),
-                   temp_dir=defaults.temp_dir, output_parent=defaults.output_parent)
+                   **{name: getattr(defaults, name) for name in GLOBAL_FIELDS})
 
 
 def frame_range_error(in_frame, out_frame) -> str:
