@@ -281,6 +281,31 @@ Use this when you can provide a good matte for the first frame. The hint should
 be a single-channel matte or an image with an alpha channel: white means subject,
 black means background.
 
+#### Reference frame (`--hint_frame`)
+
+The matte does not have to belong to the first frame. Pass
+`--hint_frame N` (0-based, absolute source frame index) to say which frame the
+`--hint_first_frame` matte describes, for example the frame where the subject is
+clearest. The hint then propagates forwards and backwards from that frame:
+
+```
+python infer.py \
+  --input shot.mp4 \
+  --output_dir out_ref_frame \
+  --hint_first_frame frame_0240_matte.png \
+  --hint_frame 240
+```
+
+`N` must lie inside the processed range (`--start_frame` / `--num_frames`) and
+needs `--hint_first_frame`; with `--start_mode middle|random_middle` give an
+explicit `--start_frame`. The default `-1` is the first processed frame (the
+previous behaviour). For any other frame the stage-1 windows containing it run
+first, forward to the end of the clip, then the earlier windows run in reverse
+order with the model's own prediction carried backwards as the hint. Stage 2
+then renders every frame from the stored batons, so this mode uses a scratch
+file like `--low_vram` does. The manifest records the resolved `hint_frame`.
+In the desktop app this is the Hint frame row (Reference-frame matte hint).
+
 By default, Hann carry is enabled. This means the model uses its own predicted
 auxiliary matte from overlapping Hann windows as a continuing hint signal after
 the first explicit hint.
@@ -707,7 +732,8 @@ python infer.py \
 Use `--start_frame N` (0-based) to pick an exact range instead:
 `[N, N + num_frames)`, or to the end when `--num_frames` is not set. It works
 for videos and frame folders and overrides `--start_mode`. A
-`--hint_first_frame` matte applies to the first processed frame and
+`--hint_first_frame` matte applies to the first processed frame (or the
+frame given by `--hint_frame`) and
 `--hint_video` is offset by the same amount. Output frames are numbered from 0;
 the manifest records the source `start_frame`.
 

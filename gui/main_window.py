@@ -66,12 +66,13 @@ class _ClipState:
     input_color_space: str
     in_frame: int | None
     out_frame: int | None
+    hint_frame: int | None = None
 
 
 def _capture(clip: Clip) -> _ClipState:
     return _ClipState(clip.settings.copy() if clip.settings is not None else None,
                       clip.hint_kind, clip.hint_path, clip.input_color_space,
-                      clip.in_frame, clip.out_frame)
+                      clip.in_frame, clip.out_frame, clip.hint_frame)
 
 
 def _reinstate(clip: Clip, state: _ClipState) -> None:
@@ -79,6 +80,7 @@ def _reinstate(clip: Clip, state: _ClipState) -> None:
     clip.hint_kind, clip.hint_path = state.hint_kind, state.hint_path
     clip.input_color_space = state.input_color_space
     clip.in_frame, clip.out_frame = state.in_frame, state.out_frame
+    clip.hint_frame = state.hint_frame
 
 
 @dataclass

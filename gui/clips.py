@@ -52,6 +52,9 @@ class Clip:
     # 0-based inclusive frame range to render; None = open start / end.
     in_frame: int | None = None
     out_frame: int | None = None
+    # Absolute 0-based frame the reference-frame matte belongs to; None = the
+    # first frame of the rendered range.
+    hint_frame: int | None = None
 
     @property
     def name(self) -> str:
