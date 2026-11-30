@@ -118,6 +118,24 @@ class _RopeAugBase(nn.Module):
         self._aug_shift: Optional[List[float]] = None
         self._aug_jitter_log: Optional[List[float]] = None
         self._aug_rescale_log: Optional[float] = None
+        self._cos_sin_cache: dict = {}
+
+    def _apply(self, fn):
+        self._cos_sin_cache.clear()
+        return super()._apply(fn)
+
+    def train(self, mode: bool = True):
+        if mode:
+            self._cos_sin_cache.clear()
+        return super().train(mode)
+
+    def _can_cache_cos_sin(self) -> bool:
+        return (
+            not self.training
+            and self._aug_shift is None
+            and self._aug_jitter_log is None
+            and self._aug_rescale_log is None
+        )
 
     def refresh_augs(self, device=None, force_eval: bool = False) -> None:
         """Call at the start of each model forward during training; clears
@@ -127,6 +145,7 @@ class _RopeAugBase(nn.Module):
             self._aug_jitter_log = None
             self._aug_rescale_log = None
             return
+        self._cos_sin_cache.clear()
         if self.shift_coords is not None and self.shift_coords > 0:
             s = float(self.shift_coords)
             self._aug_shift = (torch.empty(self.n_axes)
@@ -221,6 +240,12 @@ class RoPE3D(_RopeAugBase):
         frame-rate knob, orthogonal to the training jitter).
         """
         device = device or self.periods_t.device
+        cache_key = None
+        if self._can_cache_cos_sin():
+            cache_key = (int(num_t), int(num_h), int(num_w), float(t_stride), device)
+            cached = self._cos_sin_cache.get(cache_key)
+            if cached is not None:
+                return cached
         coord_t = _normalized_coords(num_t, device=device) * t_stride
         coord_h = _normalized_coords(num_h, device=device)
         coord_w = _normalized_coords(num_w, device=device)
@@ -242,6 +267,10 @@ class RoPE3D(_RopeAugBase):
 
         cos = torch.cat([cos_t_exp, cos_h_exp, cos_w_exp], dim=-1)
         sin = torch.cat([sin_t_exp, sin_h_exp, sin_w_exp], dim=-1)
+        if cache_key is not None:
+            if len(self._cos_sin_cache) >= 32:
+                self._cos_sin_cache.clear()
+            self._cos_sin_cache[cache_key] = (cos, sin)
         return cos, sin
 
 
@@ -287,6 +316,12 @@ class RoPE2D(_RopeAugBase):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Build (num_h * num_w, head_dim // 2) cos/sin tables."""
         device = device or self.periods_h.device
+        cache_key = None
+        if self._can_cache_cos_sin():
+            cache_key = (int(num_h), int(num_w), device)
+            cached = self._cos_sin_cache.get(cache_key)
+            if cached is not None:
+                return cached
         coord_h = _normalized_coords(num_h, device=device)
         coord_w = _normalized_coords(num_w, device=device)
         coord_h = self._aug_coord(coord_h, axis_idx=0)
@@ -301,6 +336,10 @@ class RoPE2D(_RopeAugBase):
         sin_w_exp = sin_w[None, :, :].expand(num_h, num_w, -1).reshape(N, -1)
         cos = torch.cat([cos_h_exp, cos_w_exp], dim=-1)
         sin = torch.cat([sin_h_exp, sin_w_exp], dim=-1)
+        if cache_key is not None:
+            if len(self._cos_sin_cache) >= 32:
+                self._cos_sin_cache.clear()
+            self._cos_sin_cache[cache_key] = (cos, sin)
         return cos, sin
 
 
