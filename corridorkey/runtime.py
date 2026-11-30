@@ -464,6 +464,7 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
     hint_reader = make_hint_reader(full_hint_video_path, meta)
     carry_cache = {}
     stage2_frame_cache = {}
+    vfm_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
     def flush_before(t_limit: int):
         ready = []
@@ -481,6 +482,7 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
         for i, t0 in enumerate(starts):
             t1 = min(t0 + chunk, T_all)
             Tc = t1 - t0
+            next_start = starts[i + 1] if i + 1 < len(starts) else T_all
             model_chunk, display_chunk, review_chunk = reader.window(t0, t1)
             hint_cpu = torch.zeros(1, Tc, 1, H, W, dtype=torch.bfloat16)
             hint_quality_cpu = torch.zeros(1, Tc, dtype=torch.bfloat16)
@@ -510,15 +512,62 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
             hint_quality_c = hint_quality_cpu.to(device, non_blocking=True)
             ff = rgb_radio = rgb_moge = None
             if foundation_paths is None:
-                rgb_found = display_chunk.unsqueeze(0).to(device, non_blocking=True)
-                rgb_radio, rgb_moge = _build_foundation_inputs(rgb_found)
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    ff = model.foundations(
-                        rgb_cradio=rgb_radio.reshape(Tc, 3, *rgb_radio.shape[-2:]),
-                        rgb_moge=rgb_moge.reshape(Tc, 3, *rgb_moge.shape[-2:]),
+                missing = [j for j in range(Tc) if (t0 + j) not in vfm_cache]
+                if missing:
+                    miss_disp = (
+                        display_chunk if len(missing) == Tc
+                        else display_chunk[missing]
                     )
-                cradio_feat = ff["cradio"].reshape(1, Tc, -1, H // 64, W // 64)
-                moge_feat = ff["moge"].reshape(1, Tc, -1, H // 64, W // 64)
+                    rgb_found = miss_disp.unsqueeze(0).to(device, non_blocking=True)
+                    rgb_radio, rgb_moge = _build_foundation_inputs(rgb_found)
+                    Tm = len(missing)
+                    with torch.autocast("cuda", dtype=torch.bfloat16):
+                        ff = model.foundations(
+                            rgb_cradio=rgb_radio.reshape(Tm, 3, *rgb_radio.shape[-2:]),
+                            rgb_moge=rgb_moge.reshape(Tm, 3, *rgb_moge.shape[-2:]),
+                        )
+                    del rgb_found, rgb_radio, rgb_moge
+                if len(missing) == Tc:
+                    cradio_feat = ff["cradio"].reshape(1, Tc, -1, H // 64, W // 64)
+                    moge_feat = ff["moge"].reshape(1, Tc, -1, H // 64, W // 64)
+                else:
+                    cached_j = [j for j in range(Tc) if (t0 + j) in vfm_cache]
+                    c_cached = torch.stack(
+                        [vfm_cache[t0 + j][0] for j in cached_j], dim=0
+                    ).to(device, non_blocking=True)
+                    m_cached = torch.stack(
+                        [vfm_cache[t0 + j][1] for j in cached_j], dim=0
+                    ).to(device, non_blocking=True)
+                    if not missing:
+                        cradio_feat = c_cached.unsqueeze(0)
+                        moge_feat = m_cached.unsqueeze(0)
+                    elif cached_j == list(range(len(cached_j))):
+                        cradio_feat = torch.cat([c_cached, ff["cradio"]], dim=0).unsqueeze(0)
+                        moge_feat = torch.cat([m_cached, ff["moge"]], dim=0).unsqueeze(0)
+                    else:
+                        cradio_full = c_cached.new_empty((Tc, *c_cached.shape[1:]))
+                        moge_full = m_cached.new_empty((Tc, *m_cached.shape[1:]))
+                        cradio_full[cached_j] = c_cached
+                        moge_full[cached_j] = m_cached
+                        cradio_full[missing] = ff["cradio"]
+                        moge_full[missing] = ff["moge"]
+                        cradio_feat = cradio_full.unsqueeze(0)
+                        moge_feat = moge_full.unsqueeze(0)
+                    del c_cached, m_cached
+                if next_start < t1:
+                    # Cache only the tail frames reused by the next overlapping window.
+                    tail = [(k, t0 + j) for k, j in enumerate(missing) if t0 + j >= next_start]
+                    if tail:
+                        tail_k = [k for k, _ in tail]
+                        c_tail_cpu = ff["cradio"][tail_k].cpu()
+                        m_tail_cpu = ff["moge"][tail_k].cpu()
+                        for pos, (_, t_abs) in enumerate(tail):
+                            vfm_cache[t_abs] = (c_tail_cpu[pos], m_tail_cpu[pos])
+                        del c_tail_cpu, m_tail_cpu
+                    for old_t in [t_k for t_k in vfm_cache if t_k < next_start]:
+                        del vfm_cache[old_t]
+                elif vfm_cache:
+                    vfm_cache.clear()
             else:
                 moge_feat = torch.from_numpy(np.asarray(moge_map[t0:t1]).copy())
                 moge_feat = moge_feat.unsqueeze(0).to(device, non_blocking=True).float()
@@ -528,25 +577,31 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
             if rvm_map is not None:
                 rvm_feat = torch.from_numpy(np.asarray(rvm_map[t0:t1]).copy())
                 rvm_feat = rvm_feat.unsqueeze(0).to(device, non_blocking=True).float()
+            carry_offset = max(0, next_start - t0)
+            need_carry = carry_hint_from_aux and carry_offset < Tc
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 s1 = model.stage1(
                     rgb_c, hint_c, moge_feat, cradio_feat=cradio_feat,
                     rvm_feat=rvm_feat, t_stride=1.0,
                     hint_quality=hint_quality_c,
+                    return_bottleneck=False,
+                    aux_start=(carry_offset if need_carry else None),
+                    aux_alpha_only=True,
                 )
             baton_gpu = s1["baton"][0].float()
-            if carry_hint_from_aux:
+            if need_carry:
                 aux_alpha = s1["aux"][0, :, 0:1].float()
                 aux_full = F.interpolate(
                     aux_alpha, size=(H, W), mode="bilinear",
                     align_corners=False).clamp(0.0, 1.0)
                 aux_cpu = aux_full.to("cpu", dtype=torch.bfloat16)
-                for j, t_abs in enumerate(range(t0, t1)):
+                for j, t_abs in enumerate(range(t0 + carry_offset, t1)):
                     carry_cache[t_abs] = aux_cpu[j].clone()
-                next_start = starts[i + 1] if i + 1 < len(starts) else T_all
                 for old_t in [k for k in carry_cache if k < next_start]:
                     del carry_cache[old_t]
                 del aux_alpha, aux_full, aux_cpu
+            elif carry_cache:
+                carry_cache.clear()
             w = taper_weights(Tc, overlap, is_first=(i == 0),
                               is_last=(i == len(starts) - 1),
                               device="cpu", dtype=torch.float32)
@@ -559,7 +614,6 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
                 else:
                     live_acc[t_abs] += weighted[j]
                     live_w[t_abs] += float(w_np[j])
-            next_start = starts[i + 1] if i + 1 < len(starts) else T_all
             del s1, baton_gpu, weighted, ff, cradio_feat, moge_feat, rvm_feat
             del rgb_c, hint_c, hint_quality_c, hint_cpu, hint_quality_cpu
             del model_chunk, display_chunk, review_chunk
@@ -854,6 +908,8 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                 model, input_path, meta, rvm_path,
                 chunk=max(1, min(int(cfg.hann_chunk), 8)),
                 reader_kind=reader_kind)
+            model.foundations.rvm.cpu()
+            torch.cuda.empty_cache()
             rvm_feat_path = rvm_path
         else:
             rvm_feat_path = None

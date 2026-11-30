@@ -669,7 +669,7 @@ class ThreadedVideoWriter:
                 if item is None:
                     self.q.task_done()
                     return
-                self.proc.stdin.write(item.tobytes())
+                self.proc.stdin.write(memoryview(item))
                 self.q.task_done()
         except Exception as exc:
             self.err = exc
