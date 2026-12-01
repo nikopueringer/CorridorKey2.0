@@ -44,10 +44,27 @@ DaVinci Resolve Studio 21.2.0.6. Checks ran on the local Linux workstation.
   ProRes output, premultiplied rerender, bit-identical take restore and session
   restart. The GUI process remained free of PyTorch imports.
 
-A separate native Apple Silicon run passed 586 tests with 8 skips (Linux/CUDA
-checks and the optional, unbuilt native attention extension). This used the
-bundled Python runtime and freshly built OpenDRT against the release source;
-it does not establish full-model or Resolve rendering coverage on macOS.
+## Mac validation — December 1, 2026
+
+Hardware: Apple M3 Max, 48 GiB, macOS 26.7. A freshly built app was archived,
+relocated into a folder with spaces and verified with `codesign --deep --strict`.
+The relocated bundled Python passed 586 tests with 8 skips (Linux/CUDA checks
+and the optional, unbuilt native attention extension). The native OFX bundle
+also passed its host-boundary test and signature verification.
+
+Actual model inference ran on Metal through the socket worker: 640×360 single
+frame, 3-frame temporal context, half-resolution low-memory mode, and a 750×422
+blue-screen image. Outputs were finite with alpha spanning 0–1; the image result
+was visually inspected. Single requests took 1.33–3.72 seconds after model load.
+These are small-frame smoke checks, not 4K/long-clip performance measurements.
+
+The native Mac GUI also completed the same isolated queue workflow as Linux:
+live key and wipe, interior reference matte, queued-clip edits, EXR/ProRes,
+premultiplied rerender, bit-identical take restore and session restart.
+
+The native launcher's relocation self-test now resolves filesystem aliases:
+AppKit may report `/tmp` for an app that Python resolves under `/private/tmp`.
+Both locations identify the same bundled interpreter.
 
 ## Build and install
 
@@ -72,10 +89,10 @@ so saved projects retain their effect instances.
 
 ## Scope and limits
 
-This is a release candidate. GPU/host smoke checks cover the Linux workstation
-above, not a complete camera-format, long-clip or hardware matrix. Mac packaging
-and MPS tests are separate from full-model inference and rendering in Resolve
-on Apple Silicon. Windows and AMD GPU validation are outside this release.
+This is a release candidate. Validation covers the workstations above, not a
+complete camera-format, long-clip or hardware matrix. Mac packaging,
+MPS inference and mock-host tests do not establish rendering coverage inside
+Resolve on Apple Silicon. Windows and AMD GPU validation are outside this release.
 Temporal OFX is offline processing; each requested output keys its entire
 context window. Live GUI preview is approximate and does not replace a full
 queue render with temporal context and camera-colour settings.

@@ -18,8 +18,11 @@ def main():
     from .theme import apply_theme
 
     assert sys.platform == "darwin" and platform.machine() == "arm64"
-    assert Path(sys.prefix).is_relative_to(ROOT.parent / "Python")
-    assert Path(python_exe()).is_relative_to(ROOT.parent / "Python")
+    # AppKit may launch through /tmp while __file__ resolves to /private/tmp.
+    # Compare real locations so a relocated bundle passes through either alias.
+    python_root = (ROOT.parent / "Python").resolve()
+    assert Path(sys.prefix).resolve().is_relative_to(python_root)
+    assert Path(python_exe()).resolve().is_relative_to(python_root)
     assert os.environ.get("CORRIDORKEY_BUNDLED_APP") == "1"
     paths = RuntimePaths.from_package(ROOT)
     assert paths.package_root == ROOT
