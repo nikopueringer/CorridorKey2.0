@@ -103,8 +103,10 @@ def test_linear_video_previews_preserve_shadows_before_display_encoding(tmp_path
         pytest.skip('FFmpeg required')
     rgba = np.ones((2, 3, 4), dtype='<u2') * 65535
     rgba[..., :3] = np.array([65, 196, 393], dtype='<u2')[None, :, None]
+    # Preserve the shadow codes while avoiding FFmpeg 4.4's tiny FFV1 slices.
+    rgba = np.tile(rgba, (8, 8, 1))
     path = tmp_path / 'linear.mkv'
-    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba64le', '-s:v', '3x2',
+    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba64le', '-s:v', '24x16',
                     '-r', '24', '-i', 'pipe:0', '-c:v', 'ffv1', '-level', '3', '-pix_fmt', 'gbrap16le', str(path)],
                    input=rgba.tobytes(), check=True)
     frames = []

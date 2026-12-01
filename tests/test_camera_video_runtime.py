@@ -21,13 +21,15 @@ def test_ffmpeg_camera_reader_preserves_16bit_rgb_and_absolute_frame_index(tmp_p
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         pytest.skip("ffmpeg is required for camera decode tests")
-    h, w = 2, 3
     frames = np.array([
         [[[0, 95, 1023], [1024, 2345, 4096], [8192, 12000, 16384]],
          [[32768, 40000, 49152], [55000, 60000, 64000], [65000, 65534, 65535]]],
         [[[65535, 50000, 40000], [30000, 20000, 10000], [8000, 4000, 1000]],
          [[512, 1024, 2048], [3072, 4096, 5120], [6144, 7168, 8192]]],
     ], dtype=np.uint16)
+    # FFmpeg 4.4 FFV1 corrupts 3x2 images; tile the exact codes to valid slices.
+    frames = np.tile(frames, (1, 8, 8, 1))
+    h, w = frames.shape[1:3]
     raw_path = tmp_path / "rgb48.raw"
     video_path = tmp_path / "camera.mkv"
     raw_path.write_bytes(frames.astype("<u2").tobytes())

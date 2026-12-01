@@ -17,7 +17,7 @@ from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QImage
 
 from .clips import frame_files
-from corridorkey.media_probe import positive_fps, validate_video
+from corridorkey.media_probe import positive_fps, validate_video, passthrough_args
 from corridorkey.camera_color import PROFILES, decode_to_working
 from corridorkey.camera_video import CameraVideoReader, read_frame_dir_codes
 from corridorkey.outputs import output_read_guard, validate_output_revision
@@ -308,7 +308,7 @@ class FrameSource:
             proc = subprocess.Popen(
                 [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
                  "-i", str(self.path), "-map", "0:v:0", "-an", "-sn", "-dn",
-                 "-vsync", "0", "-nostats", "-progress", "pipe:1",
+                 *passthrough_args(ffmpeg), "-nostats", "-progress", "pipe:1",
                  "-f", "null", "-"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
@@ -467,7 +467,7 @@ class FrameSource:
                 raise OSError("Cutout video preview needs ffmpeg on PATH to preserve alpha")
             self._ffmpeg = subprocess.Popen(
                 [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(self.path),
-                 "-map", "0:v:0", "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "bgra64le" if high_depth else "bgra", "pipe:1"],
+                 "-map", "0:v:0", *passthrough_args(ffmpeg), "-f", "rawvideo", "-pix_fmt", "bgra64le" if high_depth else "bgra", "pipe:1"],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
             )
             if self._interrupted.is_set():

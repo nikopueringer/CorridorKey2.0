@@ -105,6 +105,30 @@ def _file_identity(path: Path) -> tuple[int, int, int, int]:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
+@lru_cache(maxsize=16)
+def _passthrough_args_cached(ffmpeg: str, identity: tuple[int, int, int, int]) -> tuple[str, str]:
+    del identity  # Re-probe when the installed executable changes.
+    result = subprocess.run([ffmpeg, "-hide_banner", "-h", "full"],
+                            capture_output=True, text=True, timeout=8)
+    if result.returncode:
+        raise ValueError(f"Cannot inspect FFmpeg options: {result.stderr.strip()}")
+    options = {token.partition("[")[0] for token in result.stdout.split()}
+    # 4.4 lacks fps_mode; recent versions have removed the deprecated vsync.
+    if "-fps_mode" in options:
+        return ("-fps_mode", "passthrough")
+    if "-vsync" in options:
+        return ("-vsync", "0")
+    raise ValueError("FFmpeg does not advertise a timestamp passthrough option")
+
+
+def passthrough_args(ffmpeg_bin: str = "ffmpeg") -> tuple[str, str]:
+    """Preserve decoded frame order with the installed FFmpeg's supported CLI."""
+    executable = shutil.which(ffmpeg_bin)
+    if executable is None:
+        raise FileNotFoundError(f"ffmpeg binary not found: {ffmpeg_bin}. Install FFmpeg.")
+    return _passthrough_args_cached(executable, _file_identity(Path(executable)))
+
+
 @lru_cache(maxsize=128)
 def _count_decoded_cached(path_text: str, identity: tuple[int, int, int, int],
                           ffmpeg: str, executable_identity: tuple[int, int, int, int]) -> int:
@@ -117,7 +141,7 @@ def _count_decoded_cached(path_text: str, identity: tuple[int, int, int, int],
     result = subprocess.run(
         [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
          "-i", str(path), "-map", "0:v:0", "-an", "-sn", "-dn",
-         "-vsync", "0", "-nostats", "-progress", "pipe:1",
+         *passthrough_args(ffmpeg), "-nostats", "-progress", "pipe:1",
          "-f", "null", "-"],
         capture_output=True, text=True,
     )

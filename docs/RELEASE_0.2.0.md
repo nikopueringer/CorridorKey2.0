@@ -21,8 +21,9 @@ there is no model-weight migration.
 - Live decoding rejects late results from another clip. Comparisons, tab
   changes and Set In/Out/Hint use the source frame number for trimmed outputs;
   frames outside another output's range are not compared to a clamped endpoint.
-- Frame counting and high-depth video decoding use timestamp passthrough that
-  also works with Ubuntu 22.04's FFmpeg 4.4.
+- Frame counting, camera decoding and alpha previews detect the installed
+  FFmpeg's timestamp-passthrough option, supporting both 4.4 and versions that
+  have removed the deprecated `vsync` option.
 - Linux CI exercises the Python runtime, GUI and socket protocol in addition
   to the native OFX host boundary.
 
@@ -31,7 +32,8 @@ there is no model-weight migration.
 Hardware: RTX 5070, 12 GiB; NVIDIA driver 580.173.02; Python 3.12.16;
 DaVinci Resolve Studio 21.2.0.6. Checks ran on the local Linux workstation.
 
-- Python suite: 555 passed, 39 skipped (Apple GPU checks).
+- Python suite: 558 passed, 39 skipped (Apple GPU checks), including a full
+  pass with Ubuntu's FFmpeg 4.4.2 after reproducing the CI environment.
 - Release OFX build and CTest mock host passed.
 - Real CUDA socket inference passed for single-frame, 3-frame temporal,
   half-resolution and low-memory requests. Float results are finite with alpha
@@ -50,7 +52,7 @@ DaVinci Resolve Studio 21.2.0.6. Checks ran on the local Linux workstation.
 
 Hardware: Apple M3 Max, 48 GiB, macOS 26.7. A freshly built app was archived,
 relocated into a folder with spaces and verified with `codesign --deep --strict`.
-The relocated bundled Python passed 586 tests with 8 skips (Linux/CUDA checks
+The relocated bundled Python passed 589 tests with 8 skips (Linux/CUDA checks
 and the optional, unbuilt native attention extension). The native OFX bundle
 also passed its host-boundary test and signature verification.
 
@@ -66,7 +68,9 @@ premultiplied rerender, bit-identical take restore and session restart.
 
 The native launcher's relocation self-test now resolves filesystem aliases:
 AppKit may report `/tmp` for an app that Python resolves under `/private/tmp`.
-Both locations identify the same bundled interpreter.
+Both locations identify the same bundled interpreter. A separately built
+FFmpeg 9.0.2 passed 18 focused camera/alpha-preview and compatibility checks;
+the full native Mac suite used FFmpeg 8.1.1.
 
 ## Build and install
 

@@ -389,6 +389,7 @@ def test_cutout_video_uses_one_persistent_alpha_preserving_decoder(monkeypatch, 
     monkeypatch.setattr(frames.cv2, "VideoCapture", lambda path: FakeCapture())
     monkeypatch.setattr(frames, "validate_video", lambda path: None)
     monkeypatch.setattr(frames.shutil, "which", lambda name: "/fake/ffmpeg")
+    monkeypatch.setattr(frames, "passthrough_args", lambda _: ("-fps_mode", "passthrough"))
     monkeypatch.setattr(frames.subprocess, "Popen", lambda *a, **k: (calls.append((a, k)) or FakeProcess()))
     source = frames.FrameSource(tmp_path / "cutout.mov", cutout=True)
     try:

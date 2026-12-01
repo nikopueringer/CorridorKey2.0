@@ -7,7 +7,7 @@ worker for the separately packaged experimental macOS OpenFX bridge.
 
 **Current validation status:** the 0.2.0 release candidate passed a fresh app/OFX
 build, signature and relocation checks on a physical M3 Max (48 GiB, macOS 26.7),
-with **586 Python tests passed and 8 skipped**. Full-model Metal socket inference
+with **589 Python tests passed and 8 skipped**. Full-model Metal socket inference
 (single-frame, three-frame temporal and low-memory modes) and the native GUI's
 queue, hint, preview, export and take-restore workflows also passed.
 See [release validation and limits](../../docs/RELEASE_0.2.0.md).

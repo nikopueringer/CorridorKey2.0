@@ -71,6 +71,7 @@ def test_decoded_count_cache_tracks_source_replacement(monkeypatch, tmp_path):
     executable = tmp_path / "ffmpeg"
     executable.touch()
     calls = []
+    monkeypatch.setattr(media_probe, "passthrough_args", lambda _: ("-fps_mode", "passthrough"))
     monkeypatch.setattr(media_probe.shutil, "which", lambda _: str(executable))
     def count(*args, **kwargs):
         calls.append(args[0])
@@ -92,6 +93,7 @@ def test_decoded_count_cache_tracks_source_replacement(monkeypatch, tmp_path):
 ])
 def test_decoded_count_rejects_failed_or_incomplete_decode(monkeypatch, tmp_path,
                                                           returncode, stdout, stderr):
+    monkeypatch.setattr(media_probe, "passthrough_args", lambda _: ("-fps_mode", "passthrough"))
     source = tmp_path / "bad.mov"
     source.touch()
     executable = tmp_path / "ffmpeg"
@@ -130,3 +132,25 @@ def test_mp4_edit_list_uses_decoded_frames_for_full_clip_and_middle_range(tmp_pa
     full.update(input_color_space="sony_slog3_sgamut3_cine", ffmpeg_bin=ffmpeg)
     chunks = list(iter_video_frame_chunks(str(edited), full, chunk_size=4, need_model=False))
     assert sum(chunk.shape[0] for _, _, chunk in chunks) == 10
+
+
+@pytest.mark.parametrize("help_text,expected", [
+    ("-vsync set video sync method", ("-vsync", "0")),
+    ("-vsync deprecated\n-fps_mode set fps mode", ("-fps_mode", "passthrough")),
+    ("-fps_mode[:<stream_spec>] set fps mode", ("-fps_mode", "passthrough")),
+])
+def test_passthrough_supports_legacy_and_current_ffmpeg(monkeypatch, tmp_path, help_text, expected):
+    executable = tmp_path / "ffmpeg"
+    executable.touch()
+    calls = []
+    def help_command(args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, help_text, "")
+    monkeypatch.setattr(media_probe.subprocess, "run", help_command)
+    monkeypatch.setattr(media_probe.shutil, "which", lambda _: str(executable))
+    assert media_probe.passthrough_args() == expected
+    assert media_probe.passthrough_args() == expected
+    assert len(calls) == 1
+    executable.write_bytes(b"new version")
+    assert media_probe.passthrough_args() == expected
+    assert len(calls) == 2
