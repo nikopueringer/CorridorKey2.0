@@ -5,24 +5,25 @@ Joseph Slinker and Parker Wightman's MPS support (PR #15). It is separate from
 Corridor Digital's paid plugin. The desktop app also supplies the local MPS
 worker for the separately packaged experimental macOS OpenFX bridge.
 
-**Current validation status:** native macOS 15 and 26 both passed app/OFX
-packaging, signatures, relocation, launcher and numerical tests at `b4d6054`
-with **219 Python tests passed and 8 skipped on each OS**
-([verified build](https://github.com/dimmmmmmmer/CorridorKey2.0/actions/runs/43533107887)).
-This includes the correction for omitted Linear bias on M1/macOS 26
+**Current validation status:** the 0.2.0 release candidate passed a fresh app/OFX
+build, signature and relocation checks on a physical M3 Max (48 GiB, macOS 26.7),
+with **586 Python tests passed and 8 skipped**. Full-model Metal socket inference
+(single-frame, three-frame temporal and low-memory modes) and the native GUI's
+queue, hint, preview, export and take-restore workflows also passed.
+See [release validation and limits](../../docs/RELEASE_0.2.0.md).
+Actual Resolve rendering on macOS and smaller-memory Macs remain unverified.
+The runtime includes the correction for omitted Linear bias on M1/macOS 26
 ([PyTorch issue #188438](https://github.com/pytorch/pytorch/issues/188438)):
-the runtime adds bias separately on MPS, including foundation layers, while
-retaining the original CPU/CUDA path. Earlier `a66ca8e` macOS 15 artifacts do
-not contain this correction. Full-model inference and Resolve rendering on a
-physical Mac remain unverified.
+it adds bias separately on MPS, including foundation layers, while retaining
+the original CPU/CUDA path.
 Use only matching artifacts from
 a successful [community build](https://github.com/dimmmmmmmer/CorridorKey2.0/actions/workflows/community-builds.yml).
 
 ## Install and run
 
 1. Use an Apple Silicon Mac running **macOS 15 or later**. The upstream MPS
-   author tested a 24 GB M2; smaller-memory machines and this combined build
-   have not been validated with a full model on a physical Mac.
+   author tested a 24 GB M2; this combined build was checked on a 48 GB M3 Max.
+   Smaller-memory machines have not been validated for this release.
 2. Install [Homebrew](https://brew.sh), if needed, then run `brew install ffmpeg`.
    FFmpeg and FFprobe are external prerequisites; Python and Python dependencies
    are included in the app. Finder launches also search `/opt/homebrew/bin`.
@@ -64,14 +65,16 @@ Use the app and OFX archives from the same CI build. The OFX archive is
    setup described in the [OpenFX guide](../../ofx/README.md).
 
 The plugin is ad-hoc signed and not notarized, just like the app. It performs
-single-frame keying; use the standalone queue for temporal processing and hints.
+single-frame keying with optional 3/5/9-frame temporal context; use the standalone
+queue for hints and long-range temporal carry-over.
 Maximum image size is 16,777,216 pixels and 8192 per side. An 8740×5760 source
 must be processed at a smaller timeline resolution or through the standalone
 queue using a supported input codec.
 
 macOS CI exercises the compiled bundle in a mock OFX host, same-user socket
 credentials and Python worker lifecycle/cancellation/recovery. An actual
-macOS Resolve render and full-model MPS inference have not yet been verified.
+macOS Resolve render has not yet been verified; full-model MPS worker inference
+and native GUI rendering passed the physical-Mac checks above.
 
 ## Reproduce the app
 

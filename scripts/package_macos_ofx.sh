@@ -61,8 +61,9 @@ signature, then uses sudo to install CorridorKeyMacOS.ofx.bundle into
 
 This plugin requires the matching CorridorKey.app. Install and open the app,
 download its model through the app, install FFmpeg with Homebrew, and start the
-OFX engine in the app before rendering. The plugin keys one frame at a time;
-use the app's render queue for temporal processing and hints. It does not
+OFX engine in the app before rendering. The plugin keys one frame at a time
+with optional 3/5/9-frame temporal context; use the app's render queue for hints
+and long-range temporal carry-over. It does not
 contain or start the inference engine by itself.
 
 Apple Silicon packaging is provided, but full model inference inside DaVinci

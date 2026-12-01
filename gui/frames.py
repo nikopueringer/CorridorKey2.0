@@ -308,7 +308,7 @@ class FrameSource:
             proc = subprocess.Popen(
                 [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
                  "-i", str(self.path), "-map", "0:v:0", "-an", "-sn", "-dn",
-                 "-fps_mode", "passthrough", "-nostats", "-progress", "pipe:1",
+                 "-vsync", "0", "-nostats", "-progress", "pipe:1",
                  "-f", "null", "-"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )

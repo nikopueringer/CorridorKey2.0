@@ -117,7 +117,7 @@ def _count_decoded_cached(path_text: str, identity: tuple[int, int, int, int],
     result = subprocess.run(
         [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
          "-i", str(path), "-map", "0:v:0", "-an", "-sn", "-dn",
-         "-fps_mode", "passthrough", "-nostats", "-progress", "pipe:1",
+         "-vsync", "0", "-nostats", "-progress", "pipe:1",
          "-f", "null", "-"],
         capture_output=True, text=True,
     )

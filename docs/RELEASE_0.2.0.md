@@ -21,6 +21,8 @@ there is no model-weight migration.
 - Live decoding rejects late results from another clip. Comparisons, tab
   changes and Set In/Out/Hint use the source frame number for trimmed outputs;
   frames outside another output's range are not compared to a clamped endpoint.
+- Frame counting and high-depth video decoding use timestamp passthrough that
+  also works with Ubuntu 22.04's FFmpeg 4.4.
 - Linux CI exercises the Python runtime, GUI and socket protocol in addition
   to the native OFX host boundary.
 

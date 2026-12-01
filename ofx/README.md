@@ -116,10 +116,11 @@ contains the Python/MPS worker required by the small native plugin. See
 from the commercial plugin. Start **OFX engine** in the app after downloading
 models, wait for ready, and keep the app running while Resolve uses the effect.
 
-The Metal worker applies bounded spatial attention batches as well as a
-single-frame temporal window. Full-model MPS inference and actual Resolve
-rendering on macOS remain unverified; native bundle loading and local transport
-are covered by the macOS mock-host and worker tests.
+The Metal worker applies bounded spatial attention batches and supports the
+optional temporal context below. Full-model MPS socket inference, including a
+three-frame window, passed on a physical M3 Max; actual Resolve rendering on
+macOS remains unverified. Native bundle loading and local transport are covered
+by the macOS mock-host and worker tests. See [release validation](../docs/RELEASE_0.2.0.md).
 
 ## Current limits
 

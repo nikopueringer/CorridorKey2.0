@@ -32,7 +32,7 @@ class CameraVideoReader:
         if input_range != "auto":
             # Force FFmpeg's YUV range interpretation; RGB output is full-range.
             cmd += ["-vf", f"scale=in_range={'pc' if input_range == 'full' else 'tv'}:out_range=pc"]
-        cmd += ["-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough",
+        cmd += ["-map", "0:v:0", "-an", "-sn", "-dn", "-vsync", "0",
                 "-f", "rawvideo", "-pix_fmt", "rgb48le", "pipe:1"]
         # Redirect stderr to a temporary file so decoder diagnostics cannot fill
         # a pipe and block raw-frame reads on long clips.
