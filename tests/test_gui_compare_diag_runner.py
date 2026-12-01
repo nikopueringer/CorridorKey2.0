@@ -85,6 +85,48 @@ def test_compare_mode_requests_both_views_for_same_frame(app, tmp_path):
     assert viewer.mode() == "single" and not viewer.image.has_compare()
 
 
+def test_trimmed_output_compares_matching_source_frames(app, tmp_path):
+    from corridorkey.outputs import OutputSnapshot
+    from gui.main_window import MainWindow
+    from types import SimpleNamespace
+
+    loader = FakeLoader()
+    viewer = ViewerPanel(loader)
+    clip = Clip(tmp_path / "a.mov", tmp_path / "a.mov", False)
+    outputs = OutputSnapshot({"alpha": tmp_path / "alpha.mov"}, {}, {
+        "alpha": {"start_frame": 100, "frame_count": 5}})
+    viewer.set_clip(clip, outputs)
+    viewer.show_view("alpha")
+    viewer._on_loaded(str(outputs["alpha"]), 0, 5, 24.0, QImage(4, 4, QImage.Format.Format_RGB32))
+    viewer.set_mode("wipe")
+    assert viewer._compare_loader.requests[-1][1] == 100
+    assert MainWindow._viewer_frame(SimpleNamespace(viewer=viewer)) == 100
+    viewer.show_view("input")
+    assert loader.requests[-1][1] == 100
+    viewer.set_compare_view("alpha")
+    assert viewer._compare_loader.requests[-1][1] == 0
+    before = len(viewer._compare_loader.requests)
+    viewer._seek(99)  # No corresponding rendered frame: do not show clamped frame 0.
+    assert len(viewer._compare_loader.requests) == before
+    assert not viewer.image.has_compare()
+    viewer.shutdown()
+
+
+def test_compare_ignores_late_frame_for_same_path(app, tmp_path):
+    viewer = ViewerPanel(FakeLoader())
+    clip = Clip(tmp_path / "a.mov", tmp_path / "a.mov", False)
+    viewer.set_clip(clip, {"alpha": tmp_path / "alpha.mov"})
+    viewer.show_view("alpha")
+    viewer.set_mode("wipe")
+    viewer._seek(2)
+    image = QImage(4, 4, QImage.Format.Format_RGB32)
+    viewer._on_compare_loaded(str(clip.source), 0, 5, 24.0, image)
+    assert not viewer.image.has_compare()
+    viewer._on_compare_loaded(str(clip.source), 2, 5, 24.0, image)
+    assert viewer.image.has_compare()
+    viewer.shutdown()
+
+
 def test_runner_failed_to_start_stops_run(app, tmp_path):
     runner = QueueRunner()
     clips = [Clip(tmp_path / n, tmp_path / n, False) for n in ("a.mov", "b.mov")]

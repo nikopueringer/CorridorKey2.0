@@ -548,7 +548,7 @@ OfxStatus entry(const char* action, const void* handle, OfxPropertySetHandle in,
 void setHost(OfxHost* h) { host = h; }
 // Keep this identifier stable: saved Resolve effects refer to it, including
 // on macOS where the plugin is packaged in a platform-specific bundle.
-OfxPlugin plugin{kOfxImageEffectPluginApi, 1, "org.corridorkey.community.linux", 0, 1, setHost, entry};
+OfxPlugin plugin{kOfxImageEffectPluginApi, 1, "org.corridorkey.community.linux", 0, 2, setHost, entry};
 } // namespace
 
 extern "C" __attribute__((visibility("default"))) int OfxGetNumberOfPlugins() { return 1; }

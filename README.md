@@ -18,6 +18,9 @@ Any business or research inquiries for Zac can be directed to z.brooks.harris@gm
 
 ## Community desktop builds and Resolve OpenFX (experimental)
 
+See the [0.2.0 release candidate notes](docs/RELEASE_0.2.0.md) for changes,
+verified Linux workflows, packaging and current validation limits.
+
 This branch continues the desktop GUI from PR #8 and adds Linux x86-64 and Apple Silicon
 OpenFX bridges for DaVinci Resolve. See [Linux setup, build and usage](ofx/README.md).
 The GUI retains temporal processing and hints; OFX currently keys individual

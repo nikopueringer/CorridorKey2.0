@@ -488,6 +488,7 @@ class OutputTransaction:
 
     def _archive_take(self, previous: dict, previous_mtime, items: list) -> None:
         """Keep the replaced render as a take. Best effort: never raises."""
+        incomplete_take = None
         try:
             prev_token = previous.get("transaction")
             old_entries = previous.get("outputs")
@@ -506,6 +507,7 @@ class OutputTransaction:
             if takes.is_symlink() or _exists(take_dir):
                 return
             take_dir.mkdir(parents=True)
+            incomplete_take = take_dir
             for name in moved_names:
                 os.replace(backup / name, take_dir / name)
             created = previous.get("published_at")
@@ -516,9 +518,14 @@ class OutputTransaction:
             atomic_json(take_dir / TAKE_FILE, {
                 "id": prev_token, "clip": self.clip_name, "source": self.source["id"],
                 "created": created, "outputs": kept, "metadata": meta})
+            incomplete_take = None  # A valid take survives a pruning failure.
             _prune_takes_locked(self.root, self.clip_name, self.source["id"], self.keep_takes,
                                 exclude=self._exclude_takes)
         except Exception as exc:  # The new render is committed; fall back to deleting the backup.
+            if incomplete_take is not None:
+                # Files already moved out of .previous are no longer covered
+                # by stage cleanup. Do not leave an invisible, unprunable take.
+                shutil.rmtree(incomplete_take, ignore_errors=True)
             try:
                 print(f"[WARNING] Could not keep previous take: {exc}", file=sys.stderr)
             except (OSError, ValueError):

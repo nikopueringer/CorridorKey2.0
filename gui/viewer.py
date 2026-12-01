@@ -267,6 +267,8 @@ class ViewerPanel(QWidget):
         self._output_profiles: dict[str, str] = {}
         self._output_transforms: dict[str, bool | str] = {}
         self._output_fps: dict[str, float | None] = {}
+        self._output_starts: dict[str, int] = {}
+        self._output_counts: dict[str, int] = {}
         self._manifest_native_fps: float | None = None
         self._input_fps: float | None = None
         self._display_transform = True
@@ -500,6 +502,7 @@ class ViewerPanel(QWidget):
                  output_root: Path | None = None) -> None:
         """Show a clip. Calling it again for the same clip refreshes its outputs
         and keeps the frame and view."""
+        source_index = self.source_frame() if clip is self._clip else 0
         if clip is not self._clip:
             self._take_id = None
             self.stop()
@@ -519,6 +522,8 @@ class ViewerPanel(QWidget):
         self._output_profiles = {}
         self._output_transforms = {}
         self._output_fps = {}
+        self._output_starts = {}
+        self._output_counts = {}
         self._output_revisions = {}
         self._manifest_native_fps = None
         if clip and outputs:
@@ -530,6 +535,12 @@ class ViewerPanel(QWidget):
                 if isinstance(value.get("view_transform"), str) and value["view_transform"] in PRESETS}
             self._output_fps = {
                 key: _positive_fps(value.get("native_fps")) for key, value in entries.items()}
+            self._output_starts = {
+                key: value["start_frame"] for key, value in entries.items()
+                if type(value.get("start_frame")) is int and value["start_frame"] >= 0}
+            self._output_counts = {
+                key: value["frame_count"] for key, value in entries.items()
+                if type(value.get("frame_count")) is int and value["frame_count"] > 0}
             for key, value in entries.items():
                 revision = value.get("revision") if isinstance(value, dict) else None
                 if take is not None or not isinstance(revision, str) or not revision:
@@ -555,6 +566,7 @@ class ViewerPanel(QWidget):
         self.live_button.setEnabled(clip is not None)
         if self._view not in self._paths and not (self._view == "live" and self._live_available()):
             self._view = "input"
+        self._index = max(0, source_index - self._output_starts.get(self._view, 0))
         self._check_tab()
         self._refresh_compare_choices()
         self.view_transform.setVisible(self._input_profile != "legacy" and self._view == "input")
@@ -638,6 +650,10 @@ class ViewerPanel(QWidget):
     def has_view(self, key: str) -> bool:
         return key in self._paths or (key == "live" and self._live_available())
 
+    def source_frame(self) -> int:
+        """Absolute source frame, including a rendered output's In point."""
+        return self._index + self._output_starts.get(self._view, 0)
+
     def show_view(self, key: str) -> None:
         if key == "live":
             if self._live_available():
@@ -651,6 +667,7 @@ class ViewerPanel(QWidget):
                 self._check_tab()
             return
         if key in self._paths:
+            self._index = max(0, self.source_frame() - self._output_starts.get(key, 0))
             self._view = key
             self._check_tab()
             self.view_transform.setVisible(self._input_profile != "legacy" and key == "input")
@@ -708,11 +725,23 @@ class ViewerPanel(QWidget):
             return
         if self._clip is None or key not in self._paths:
             return
+        index = self._compare_index()
+        self.image.set_compare_image(QImage())
+        if index is None:
+            return
         if self._compare_loader is None:
             self._compare_loader = type(self.loader)(self)
             self._compare_loader.loaded.connect(self._on_compare_loaded)
             self._compare_loader.failed.connect(self._on_compare_failed)
-        self._compare_loader.request(self._paths[key], self._index, **self._request_args(key))
+        self._compare_loader.request(self._paths[key], index, **self._request_args(key))
+
+    def _compare_index(self) -> int | None:
+        key = self._compare_view
+        index = self.source_frame() - self._output_starts.get(key, 0)
+        count = self._output_counts.get(key)
+        if index < 0 or (count is not None and index >= count):
+            return None
+        return index
 
     def _request_args(self, view: str) -> dict:
         input_view = view == "input"
@@ -738,7 +767,8 @@ class ViewerPanel(QWidget):
 
     def _on_compare_loaded(self, path: str, index: int, count: int, fps: float, image: QImage) -> None:
         current = self._paths.get(self._compare_view)
-        if self._mode == "single" or current is None or path != str(current):
+        if (self._mode == "single" or current is None or path != str(current)
+                or index != self._compare_index()):
             return
         self.image.set_compare_image(image)
 
@@ -766,6 +796,7 @@ class ViewerPanel(QWidget):
         self._waiting = False
         fps = _positive_fps(fps) or _positive_fps(self._fps) or 24.0
         fps_changed = fps != self._fps
+        index_changed = index != self._index
         self._index, self._count, self._fps = index, count, fps
         if self._timer.isActive() and fps_changed:
             self._timer.start(max(1, round(1000 / (self._fps or 24.0))))
@@ -783,6 +814,8 @@ class ViewerPanel(QWidget):
         self.metadata_label.setText(f"{image.width()} × {image.height()} · {fps:g} fps · "
                                     f"{count} frames · {duration:.2f} s")
         self.image.set_image(image)
+        if index_changed and self._mode != "single":
+            self._request_compare()
 
     def _on_count_corrected(self, path: str, count: int) -> None:
         if not self._current(path) or count <= 0:
@@ -897,6 +930,10 @@ class ViewerPanel(QWidget):
             return
         self._live_engine_requested = False
         self.stop()
+        # A trimmed output uses a local frame index. Decode the corresponding
+        # source frame and keep live previews on the source's frame numbering.
+        if self._view not in ("input", "live"):
+            self.show_view("input")
         self._live_cancel()
         self._live_started = time.monotonic()
         self._live_timer.start()
@@ -915,13 +952,14 @@ class ViewerPanel(QWidget):
         self._live_loader.request(self._paths["input"], self._index, **self._request_args("input"))
 
     def _on_live_input(self, path: str, index: int, count: int, fps: float, image: QImage) -> None:
-        if self._live_fetching is None or index != self._live_fetching or self._live_pending is None:
+        if (self._live_fetching is None or index != self._live_fetching
+                or self._live_pending is None or path != str(self._paths.get("input"))):
             return
         self._live_fetching = None
         self._live_send(image)
 
     def _on_live_input_failed(self, path: str, message: str) -> None:
-        if self._live_fetching is None:
+        if self._live_fetching is None or path != str(self._paths.get("input")):
             return
         self._live_fail(f"Preview key: cannot read the input frame ({message})")
 

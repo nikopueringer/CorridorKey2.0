@@ -155,6 +155,7 @@ def test_archive_failure_falls_back_to_deleting_backup(env, monkeypatch, capsys)
     assert list_takes(root, source, "shot") == []
     assert "Could not keep previous take" in capsys.readouterr().err
     assert not (root / ".staging").exists()
+    assert not list((root / TAKES_DIR).glob("*/shot_alpha_exr"))
     assert read_outputs(root, source, "shot").entries["alpha"]["frame_count"] == 2
 
 

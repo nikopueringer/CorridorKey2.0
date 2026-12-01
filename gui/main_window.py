@@ -609,7 +609,7 @@ class MainWindow(QMainWindow):
 
     def _viewer_frame(self) -> int | None:
         """The viewer's current 0-based frame, or None when no media is shown."""
-        return self.viewer._index if self.viewer._count else None
+        return self.viewer.source_frame() if self.viewer._count else None
 
     def _snapshot(self, clips) -> _Snapshot:
         return _Snapshot(self.settings.defaults(), {clip: _capture(clip) for clip in clips})

@@ -13,6 +13,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  linux-runtime:
+    name: Linux runtime and GUI tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+      - name: Install runtime test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg libegl1 libopengl0
+          uv venv --python 3.12 venv
+          uv pip install --python venv/bin/python torch==2.9.1 torchvision==0.24.1 --index-url https://download.pytorch.org/whl/cpu
+          uv pip install --python venv/bin/python -r requirements.txt -r requirements-gui.txt pytest
+          venv/bin/python scripts/build_opendrt.py
+      - name: Verify runtime, queue, previews and worker protocol
+        env:
+          QT_QPA_PLATFORM: offscreen
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+        run: venv/bin/python -m pytest -q -rs tests
+
   macos-app:
     name: Apple Silicon app and OFX (${{ matrix.os }})
     # Exercise the minimum OS as well as the current one. Independent jobs

@@ -148,6 +148,24 @@ def test_oom_at_smallest_profile_reraises(monkeypatch, tmp_path):
     assert len(seen) == 1
 
 
+def test_oom_uses_profile_selected_during_attempt(monkeypatch, tmp_path, capsys):
+    # Automatic sizing may replace the caller's single-frame starting profile.
+    cfg, seen = _retry_harness(monkeypatch, tmp_path, [_oom_cuda()], auto_vram=True,
+                               hann_chunk=1, hann_stride=1, low_vram=True)
+    assert _call(cfg) == "ok"
+    assert len(seen) == 2
+    assert f"hann_chunk={seen[0][0]}, low_vram={seen[0][1]}" in capsys.readouterr().out
+
+
+def test_oom_stops_when_auto_sizing_reaches_smallest_profile(monkeypatch, tmp_path):
+    cfg, seen = _retry_harness(monkeypatch, tmp_path, [_oom_cuda()] * 5, auto_vram=True)
+    monkeypatch.setattr(estimates, "select_vram_profile",
+                        lambda *a, **k: (1, 1, True, 1.0))
+    with pytest.raises(torch.OutOfMemoryError):
+        _call(cfg)
+    assert len(seen) == 1
+
+
 def test_non_oom_errors_are_not_retried(monkeypatch, tmp_path):
     cfg, seen = _retry_harness(monkeypatch, tmp_path, [RuntimeError("boom")], auto_vram=True)
     with pytest.raises(RuntimeError, match="boom"):

@@ -281,3 +281,19 @@ def test_viewer_shows_inline_error(app, monkeypatch, tmp_path):
     assert not viewer.has_view("live") and viewer.live_button.isEnabled()
     viewer.shutdown()
     engine.close()
+
+
+def test_live_decode_ignores_previous_clip_at_same_frame(app, monkeypatch, tmp_path):
+    viewer, loader, clip, state = make_viewer(tmp_path)
+    sent = []
+    monkeypatch.setattr(viewer, "_live_send", sent.append)
+    viewer._input_image = None
+    viewer.preview_key()
+    viewer._on_live_input(str(tmp_path / "previous.mov"), 0, 10, 24.0, QImage(8, 6, QImage.Format.Format_RGB888))
+    assert sent == []
+    assert viewer._live_fetching == 0
+    viewer._on_live_input_failed(str(tmp_path / "previous.mov"), "old decode failed")
+    assert viewer._live_pending is not None
+    viewer._on_live_input(str(clip.source), 0, 10, 24.0, QImage(8, 6, QImage.Format.Format_RGB888))
+    assert len(sent) == 1
+    viewer.shutdown()

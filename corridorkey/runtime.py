@@ -1098,12 +1098,14 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
     device = model_device(model)
     attempts = 0
     while True:
-        failed_profile = (cfg.hann_chunk, cfg.low_vram)
         try:
             return _run_inference_once(
                 model, input_path, output_dir, cfg, writer_cfg, **kwargs)
         except Exception as exc:
             oom, label = is_out_of_memory(exc)
+            # Automatic sizing mutates cfg inside the attempt. The caller's
+            # starting profile may be entirely different from the one that failed.
+            failed_profile = (cfg.hann_chunk, cfg.low_vram)
             if (not oom or not cfg.auto_vram or attempts >= MAX_OOM_RETRIES
                     or cfg.vram_estimate_gb is None
                     or failed_profile == (1, True)):
