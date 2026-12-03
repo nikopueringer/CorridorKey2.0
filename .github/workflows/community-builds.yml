@@ -1,0 +1,191 @@
+name: Community desktop builds
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/linux-resolve-ofx, codex/perf-vfm-attention-windows]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: community-builds-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-runtime:
+    name: Linux runtime and GUI tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+      - name: Install runtime test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg libegl1 libopengl0
+          uv venv --python 3.12 venv
+          uv pip install --python venv/bin/python torch==2.9.1 torchvision==0.24.1 --index-url https://download.pytorch.org/whl/cpu
+          uv pip install --python venv/bin/python -r requirements.txt -r requirements-gui.txt pytest
+          venv/bin/python scripts/build_opendrt.py
+      - name: Verify runtime, queue, previews and worker protocol
+        env:
+          QT_QPA_PLATFORM: offscreen
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+        run: venv/bin/python -m pytest -q -rs tests
+
+  macos-app:
+    name: Apple Silicon app and OFX (${{ matrix.os }})
+    # Exercise the minimum OS as well as the current one. Independent jobs
+    # also allow either standard arm64 pool to progress during capacity limits.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+      - name: Ensure external video tools for runtime tests
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            brew install ffmpeg
+          fi
+      - name: Fetch OpenFX headers
+        run: git clone --depth 1 --branch OFX_Release_1_4_TAG https://github.com/AcademySoftwareFoundation/openfx.git "$RUNNER_TEMP/openfx"
+      - name: Build and package the macOS OFX plugin
+        env:
+          OFX_INCLUDE_DIR: ${{ runner.temp }}/openfx/include
+        run: ./scripts/package_macos_ofx.sh
+      - name: Verify OpenFX bundle executable discovery name
+        run: |
+          ditto -x -k dist/CorridorKeyMacOS-OFX-arm64.zip "$RUNNER_TEMP/mac-ofx"
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+          bundle = Path("${{ runner.temp }}/mac-ofx/CorridorKeyMacOS-OFX/CorridorKeyMacOS.ofx.bundle")
+          executable = bundle.name.removesuffix(".bundle")
+          plist = plistlib.loads((bundle / "Contents/Info.plist").read_bytes())
+          assert plist["CFBundleExecutable"] == executable, plist["CFBundleExecutable"]
+          assert (bundle / "Contents/MacOS" / executable).is_file()
+          PY
+      - name: Build native app with bundled Python
+        run: ./scripts/build_macos.sh
+      - name: Verify the archived app after relocation
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/Relocation Test"
+          ditto -x -k dist/CorridorKey-macOS-arm64.zip "$RUNNER_TEMP/Relocation Test"
+          APP="$RUNNER_TEMP/Relocation Test/CorridorKey.app"
+          rm -rf dist/CorridorKey.app
+          codesign --verify --deep --strict "$APP"
+          QT_QPA_PLATFORM=offscreen "$APP/Contents/MacOS/CorridorKey" --bundle-self-test
+          if "$APP/Contents/MacOS/CorridorKey" --bundle-self-test-fail; then
+            echo "Launcher incorrectly hid a failing child process"
+            exit 1
+          else
+            test "$?" -eq 17
+          fi
+          PY="$APP/Contents/Resources/Python/bin/python3"
+          SRC="$APP/Contents/Resources/src"
+          "$PY" "$SRC/infer.py" --help
+          "$PY" "$SRC/scripts/diagnose_mps_attention.py" --output "$RUNNER_TEMP/mps-attention.json"
+          "$PY" -c 'import platform, torch; assert platform.machine() == "arm64"; assert torch.backends.mps.is_available(), "Metal is required for release verification"'
+          uv pip install --python "$PY" --target "$RUNNER_TEMP/test-tools" pytest
+          cd "$SRC"
+          PYTHONPATH="$RUNNER_TEMP/test-tools" QT_QPA_PLATFORM=offscreen "$PY" -m pytest -q tests
+      - name: Upload Apple Silicon build
+        uses: actions/upload-artifact@v4
+        with:
+          name: CorridorKey-macOS-arm64-${{ matrix.os }}
+          path: dist/CorridorKey-macOS-arm64.zip
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload Apple Silicon OFX plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: CorridorKeyMacOS-ofx-arm64-${{ matrix.os }}
+          path: dist/CorridorKeyMacOS-OFX-arm64.zip
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload diagnostic log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macOS-launcher-log-${{ matrix.os }}
+          path: |
+            ~/Library/Logs/CorridorKey2.0/
+            ${{ runner.temp }}/mps-attention.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+  linux-ofx:
+    name: Linux OFX bundle
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch OpenFX headers
+        run: git clone --depth 1 --branch OFX_Release_1_4_TAG https://github.com/AcademySoftwareFoundation/openfx.git "$RUNNER_TEMP/openfx"
+      - name: Build and exercise host boundary
+        run: |
+          cmake -S ofx -B build/ofx -DCMAKE_BUILD_TYPE=Release -DOFX_INCLUDE_DIR="$RUNNER_TEMP/openfx/include"
+          cmake --build build/ofx --parallel 2
+          ctest --test-dir build/ofx --output-on-failure
+          mkdir -p dist
+          tar -czf dist/CorridorKeyLinux-ofx-x86_64.tar.gz -C build/ofx CorridorKeyLinux.ofx.bundle
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CorridorKeyLinux-ofx-x86_64
+          path: dist/CorridorKeyLinux-ofx-x86_64.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+  windows-app:
+    name: Windows x64 desktop (CUDA 12.8)
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: FedericoCarboni/setup-ffmpeg@v3
+        with:
+          ffmpeg-version: '9.1'
+      - name: Build standalone Windows package
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          OPENCV_IO_ENABLE_OPENEXR: '1'
+        run: ./scripts/build_windows.ps1
+      - name: Test relocated Windows package
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          OPENCV_IO_ENABLE_OPENEXR: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $Target = Join-Path $env:RUNNER_TEMP 'Relocated app'
+          Expand-Archive dist/CorridorKey-Windows-x64.zip $Target
+          Remove-Item -Recurse -Force dist/CorridorKey-Windows-x64
+          $App = Join-Path $Target 'CorridorKey-Windows-x64'
+          & "$App/Python/python.exe" "$App/packaging/windows/launch.py" --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Relocated self-test failed' }
+          uv pip install --python "$App/Python/python.exe" --system --break-system-packages pytest pytest-timeout
+          Set-Location "$App/src"
+          & "$App/Python/python.exe" -m pytest -vv --timeout=90 --timeout-method=thread tests/test_hint_frame.py tests/test_inference_optimizations.py tests/test_writer_safety.py tests/test_queue_session.py tests/test_queue_recovery.py tests/test_takes.py tests/test_camera_color_review.py
+          if ($LASTEXITCODE -ne 0) { throw 'Windows tests failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CorridorKey-Windows-x64
+          path: |
+            dist/CorridorKey-Windows-x64.zip
+            dist/CorridorKey-Windows-x64.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30

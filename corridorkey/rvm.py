@@ -262,16 +262,48 @@ class _GatedTransformerCore(nn.Module):
             mlp_hidden=mlp_hidden, num_blocks=num_xa_blocks,
         )
 
-    def forward(self, inputs: torch.Tensor, state: torch.Tensor
-                 ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """inputs: (B, N, D) current encoded frame tokens. state: (B, N, D).
-        Returns (features, new_state)."""
-        update = torch.sigmoid(self.input_update(inputs) + self.state_update(state))
-        reset  = torch.sigmoid(self.input_reset(inputs)  + self.state_reset(state))
+    def _step(
+        self,
+        inputs: torch.Tensor,
+        state: torch.Tensor,
+        in_u: torch.Tensor,
+        in_r: torch.Tensor,
+        w_state_gates: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        st_u, st_r = F.linear(state, w_state_gates).chunk(2, dim=-1)
+        update = torch.sigmoid(in_u + st_u)
+        reset = torch.sigmoid(in_r + st_r)
         gated_kv = reset * self.state_layer_norm(state)
         h = self.transformer(inputs, gated_kv)
         out = (1.0 - update) * state + update * h
         return out, out
+
+    def forward(self, inputs: torch.Tensor, state: torch.Tensor
+                 ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """inputs: (B, N, D) current encoded frame tokens. state: (B, N, D).
+        Returns (features, new_state)."""
+        in_u, in_r = F.linear(
+            inputs,
+            torch.cat((self.input_update.weight, self.input_reset.weight), dim=0),
+        ).chunk(2, dim=-1)
+        w_state = torch.cat((self.state_update.weight, self.state_reset.weight), dim=0)
+        return self._step(inputs, state, in_u, in_r, w_state)
+
+    def forward_sequence(
+        self,
+        encoded: torch.Tensor,
+        state: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Run all T steps, hoisting input gate projections out of the loop."""
+        B, T, N, D = encoded.shape
+        w_in = torch.cat((self.input_update.weight, self.input_reset.weight), dim=0)
+        w_state = torch.cat((self.state_update.weight, self.state_reset.weight), dim=0)
+        in_u, in_r = F.linear(encoded, w_in).chunk(2, dim=-1)
+        features = encoded.new_empty(B, T, N, D)
+        for t in range(T):
+            out, state = self._step(encoded[:, t], state, in_u[:, t], in_r[:, t], w_state)
+            features[:, t] = out
+        return features, state
 
 
 # ---------------------------------------------------------------------------
@@ -323,6 +355,11 @@ class RVMVideoSiamMAE(nn.Module):
             mlp_hidden=cfg['rnn_mlp_hidden'],
             num_xa_blocks=cfg['rnn_num_xa_blocks'],
         )
+        self._posenc_cache: dict[tuple[int, int], torch.Tensor] = {}
+
+    def _apply(self, fn, recurse=True):
+        self._posenc_cache.clear()
+        return super()._apply(fn, recurse=recurse)
 
     # -- internals -------------------------------------------------------
 
@@ -334,8 +371,13 @@ class RVMVideoSiamMAE(nn.Module):
         BT, D, h, w = x.shape
         # Channel-last token layout.
         x = x.permute(0, 2, 3, 1)                             # (B·T, h, w, D)
-        # Add posenc (resized from base 16×16 if needed).
-        posenc = _resize_posenc(self.base_posenc, h, w)       # (h, w, D)
+        # Add posenc (resized from base 16×16 if needed, cached per grid shape).
+        posenc = self._posenc_cache.get((h, w))
+        if posenc is None or posenc.device != self.base_posenc.device:
+            posenc = _resize_posenc(self.base_posenc, h, w)   # (h, w, D)
+            if len(self._posenc_cache) >= 8:
+                self._posenc_cache.clear()
+            self._posenc_cache[(h, w)] = posenc
         x = x + posenc
         # Flatten spatial and prepend CLS.
         x = x.reshape(BT, h * w, D)
@@ -374,13 +416,10 @@ class RVMVideoSiamMAE(nn.Module):
         encoded_bt = self._run_encoder(tokens_bt)             # (B·T, N, D)
         encoded = encoded_bt.view(B, T, N, self.embed_dim)
 
-        # (2) Rnn core — sequential over T.
+        # (2) Rnn core — batched input gates, sequential state transitions over T.
         if state is None:
             state = encoded.new_zeros(B, N, self.embed_dim)
-        features = encoded.new_empty(B, T, N, self.embed_dim)
-        for t in range(T):
-            out, state = self.rnn_core(encoded[:, t], state)
-            features[:, t] = out
+        features, state = self.rnn_core.forward_sequence(encoded, state)
 
         # (3) Reshape: drop CLS, channel-first.
         patch_feats = features[:, :, 1:, :]                   # (B, T, h·w, D)

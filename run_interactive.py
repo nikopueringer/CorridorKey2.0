@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import shutil
 from pathlib import Path
+from corridorkey.outputs import default_output_dir
 
 DEFAULT_TEMP_DIR = str(Path(tempfile.gettempdir()) / "corridorkey_v2")
 
@@ -351,10 +352,10 @@ def main():
         print(f"Selected outputs: {Colors.GREEN}{', '.join(outputs)}{Colors.RESET}")
 
         cutout_linear = False
-        if "cutout" in outputs:
-            print_subheader("Cutout Color Space & Alpha Mode")
+        if "fg" in outputs or "cutout" in outputs:
+            print_subheader("Foreground / Cutout Video RGB Encoding")
             cutout_choice = prompt_choices(
-                "Select Cutout Color Space & Alpha Mode:",
+                "Select Foreground / Cutout Video RGB Encoding:",
                 [
                     "Straight sRGB color with linear alpha (Default / Standard compatibility)",
                     "Straight linear color with linear alpha (VFX linear)"
@@ -364,7 +365,7 @@ def main():
             cutout_linear = (cutout_choice == 2)
 
         despill_strength = 0.5
-        if "cutout" in outputs or "checker" in outputs:
+        if any(name in outputs for name in ("fg", "cutout", "checker")):
             print_subheader("Despill Configuration")
             val = prompt_input(
                 "Enter despill strength [0.0 - 1.0] (0.0 is no despill, 1.0 is full despill)",
@@ -498,10 +499,9 @@ def main():
                     print(f"Running clip in {Colors.YELLOW}No Hint{Colors.RESET} mode.")
 
             # Resolve output directory
-            if custom_output_parent:
-                output_dir = str(Path(custom_output_parent) / f"out_{clip.stem}").replace("\\", "/")
-            else:
-                output_dir = str(clip.parent / f"out_{clip.stem}").replace("\\", "/")
+            parent = Path(custom_output_parent) if custom_output_parent else clip.parent
+            output_dir = default_output_dir(
+                clip_input_to_pass, parent=parent, display_name=clip.stem).as_posix()
             print(f"Output directory: {Colors.GREEN}{output_dir}{Colors.RESET}")
 
             # Assemble command
@@ -523,7 +523,7 @@ def main():
                     
             cmd.extend(["--outputs"] + outputs)
             if cutout_linear:
-                cmd.append("--cutout_linear")
+                cmd.append("--video_rgb_linear")
             cmd.extend(["--despill_strength", str(despill_strength)])
             if clip.is_dir() and frame_dir_linear:
                 cmd.append("--frame_dir_linear")
@@ -697,9 +697,9 @@ def main():
         print(f"Selected outputs: {Colors.GREEN}{', '.join(outputs)}{Colors.RESET}")
 
         cutout_linear = False
-        if "cutout" in outputs:
+        if "fg" in outputs or "cutout" in outputs:
             cutout_choice = prompt_choices(
-                "Select Cutout Color Space & Alpha Mode:",
+                "Select Foreground / Cutout Video RGB Encoding:",
                 [
                     "Straight sRGB color with linear alpha (Default / Standard compatibility)",
                     "Straight linear color with linear alpha (VFX linear)"
@@ -709,7 +709,7 @@ def main():
             cutout_linear = (cutout_choice == 2)
 
         despill_strength = 0.5
-        if "cutout" in outputs or "checker" in outputs:
+        if any(name in outputs for name in ("fg", "cutout", "checker")):
             print_subheader("Despill Configuration")
             val = prompt_input(
                 "Enter despill strength [0.0 - 1.0] (0.0 is no despill, 1.0 is full despill)",
@@ -858,12 +858,11 @@ def main():
             is_first_run = False
 
             # Determine output directory for the current clip
-            if custom_output_parent:
-                input_path_obj = Path(input_path)
-                output_dir = str(Path(custom_output_parent) / f"out_{input_path_obj.stem}").replace("\\", "/")
-            else:
-                input_path_obj = Path(input_path)
-                output_dir = str(input_path_obj.parent / f"out_{input_path_obj.stem}").replace("\\", "/")
+            input_path_obj = Path(input_path)
+            input_path_to_pass = str(seq_input_dir) if is_image_seq_dir else input_path
+            parent = Path(custom_output_parent) if custom_output_parent else input_path_obj.parent
+            output_dir = default_output_dir(
+                input_path_to_pass, parent=parent, display_name=input_path_obj.stem).as_posix()
                 
             print(f"Output directory: {Colors.GREEN}{output_dir}{Colors.RESET}")
 
@@ -889,7 +888,7 @@ def main():
                     
             cmd.extend(["--outputs"] + outputs)
             if cutout_linear:
-                cmd.append("--cutout_linear")
+                cmd.append("--video_rgb_linear")
             cmd.extend(["--despill_strength", str(despill_strength)])
             if is_image_seq_dir and frame_dir_linear:
                 cmd.append("--frame_dir_linear")

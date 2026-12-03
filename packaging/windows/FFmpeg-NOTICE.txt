@@ -1,0 +1,11 @@
+FFmpeg 9.1 full static build from Gyan Doshi.
+Copyright the FFmpeg developers and the included library authors.
+This separately executed tool is distributed under GPL version 3 or later.
+The GPLv3 text is provided in COPYING.GPLv3. FFmpeg-license.txt and
+FFmpeg-build.txt record the actual binary license and build configuration.
+
+Binary distribution: https://github.com/GyanD/codexffmpeg/releases/tag/9.1
+Build information and source links: https://www.gyan.dev/ffmpeg/builds/
+FFmpeg source: https://github.com/FFmpeg/FFmpeg/tree/n9.1
+The source of enabled external libraries remains available from their
+respective publishers listed by the build distributor.

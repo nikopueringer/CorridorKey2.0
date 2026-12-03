@@ -1,0 +1,15 @@
+OpenDRT v1.1.0
+Written by Jed Smith
+https://github.com/jedypod/open-display-transform
+Source: https://raw.githubusercontent.com/jedypod/open-display-transform/v1.1.0/display-transforms/opendrt/OpenDRT.dctl
+Upstream tag: v1.1.0 (8804747)
+OpenDRT.dctl SHA-256: 75f73562c4b93ea8e9827939a34b4232f169e73816a10261bfe208863b152026
+
+OpenDRT.dctl is unmodified. License: GPLv3; see LICENSE in this directory.
+The CPU compatibility adapter at corridorkey/native/opendrt.cpp is also GPLv3.
+Neither file is relicensed under CorridorKey's top-level license.
+
+Experimental integration submitted for upstream review. Compatibility between
+the OpenDRT and CorridorKey licensing requirements remains unresolved; this
+contribution does not claim otherwise. Resolve those requirements before
+merging or releasing combined packages.

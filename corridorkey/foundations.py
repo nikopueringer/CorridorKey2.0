@@ -325,3 +325,27 @@ class FrozenFoundations(nn.Module):
     def vfm_dim(self):
         """Concatenated foundation channel count."""
         return self.cradio_dim + self.moge_dim + self.rvm_dim
+
+
+# MoGe parts the runtime never calls: FrozenFoundations only uses
+# `moge.encoder`. The stats and weights for the encoder are unaffected, and the
+# runtime checkpoint carries no foundation tensors, so dropping these after the
+# weights load cannot break a later load_state_dict(strict=False) either (the
+# missing foundations.* keys are the ones the loader already ignores).
+_UNUSED_MOGE_PARTS = ("neck", "points_head", "normal_head", "mask_head", "scale_head")
+
+
+def drop_unused_foundation_parts(model) -> int:
+    """Delete the unused MoGe neck/heads; returns the number of parameters freed."""
+    from .device import empty_cache, model_device
+    moge = getattr(model.foundations, "moge", None)
+    freed = 0
+    if moge is not None:
+        for name in _UNUSED_MOGE_PARTS:
+            part = getattr(moge, name, None)
+            if isinstance(part, nn.Module):
+                freed += sum(p.numel() for p in part.parameters())
+                setattr(moge, name, None)
+    if freed:
+        empty_cache(model_device(model))
+    return freed

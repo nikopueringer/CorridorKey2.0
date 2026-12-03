@@ -16,7 +16,79 @@ Led by Ale Alvaro, we now have a plugin (and stand-alone app) available for almo
 Any business or research inquiries for Zac can be directed to z.brooks.harris@gmail.com
 
 
+## Community desktop builds and Resolve OpenFX (experimental)
+
+See the [0.2.0 release candidate notes](docs/RELEASE_0.2.0.md) for changes,
+verified Linux workflows, packaging and current validation limits.
+
+This branch continues the desktop GUI from PR #8 and adds Linux x86-64 and Apple Silicon
+OpenFX bridges for DaVinci Resolve. See [Linux setup, build and usage](ofx/README.md).
+The GUI retains temporal processing and hints; OFX currently keys individual
+frames through a separate local CUDA or MPS worker. This community build is separate
+from the official paid plugin. Apple Silicon packaging includes bundled Python
+and an MPS backend: [Mac build, validation status and usage](packaging/macos/README.md).
+See the [review of all upstream pull requests](docs/PR_REVIEW.md) for integration decisions.
+
+The desktop queue shows live elapsed processing time and phase-specific estimates
+after enough completed work is available. Completion records total and keying time
+per clip, plus the queue's total time. Low-VRAM stage-two inference has its own
+progress; finishing the encoder does not display an unsupported ETA.
+
+Render results are ordinary files directly inside each output folder; EXR frames
+are one directory level below. No output links are created. Render settings remain
+in the colour JSON.
+Cancellation and write errors preserve the last successful output. New source-specific output folder names avoid
+collisions between identically named clips. See [output storage and compatibility](docs/CAMERA_COLOR.md).
+
 ## Setup
+
+### Apple Silicon Mac
+
+Use native arm64 Python 3.12, a macOS version with Metal bfloat16 support
+(macOS 14 or later), and `ffmpeg` on your `PATH`. From the repository root:
+
+```sh
+python3.12 -m venv venv
+source venv/bin/activate
+pip install torch==2.9.1 torchvision==0.24.1
+pip install -r requirements.txt
+python scripts/download_weights.py
+python infer.py --input /path/to/clip.mp4 --output_dir /path/to/output
+```
+
+The existing CLI automatically selects Metal when CUDA is unavailable.
+Metal uses synchronous uploads and the CPU area-resize operator for dimensions
+unsupported by Metal's adaptive pooling. The CUDA execution path is unchanged.
+The Mac dependencies select a tested OpenCV decoder to avoid corrupted final
+rows in YUV444 video with the older Apple Silicon wheel.
+
+On macOS 15 or later, optional native MPSGraph attention reduces attention
+memory and improves throughput. With Apple's command-line developer tools
+installed, build it in the same Python environment before running inference:
+
+```sh
+python scripts/build_mps_attention.py
+```
+
+Rebuild after changing PyTorch or moving the environment. A missing or
+incompatible library uses the bounded PyTorch path. Set
+`CORRIDORKEY_MPS_NATIVE_ATTENTION=0` to disable native attention for comparisons.
+
+Automatic memory selection reserves headroom for unified memory and reduces
+foundation, attention, and MLP batches on smaller Macs. Existing explicit Hann
+and low-VRAM settings retain control. Metal allocation limits remain enabled;
+explicit `PYTORCH_MPS_HIGH_WATERMARK_RATIO` / `PYTORCH_MPS_LOW_WATERMARK_RATIO`
+settings are respected.
+
+A 302-frame 3840×2160 clip completed on a 24 GiB M2 with native attention:
+3 h 58 min end to end, 11.96 GiB sampled inference-process peak (excluding
+separate FFmpeg processes). Both output videos decoded all 302 frames at native
+resolution. Model weights and resolution were preserved. This remains a slow
+offline workflow; automatic settings can use shorter temporal context.
+Native attention can introduce floating-point differences, and identical
+CUDA/Metal pixels are not guaranteed.
+
+### NVIDIA CUDA
 
 You need an NVIDIA GPU (currently RTX 30-series or newer) with at least 4 GB of VRAM
 for footage up to 1440p, or 6 GB for 4K, `ffmpeg` on your PATH, and a Python
@@ -70,6 +142,90 @@ You can also start the same guided session directly:
 ```
 python run_interactive.py /path/to/clip.mp4
 ```
+
+## Desktop App
+
+There is also a desktop UI in `gui/`: a clip queue, a viewer for the input and
+every output, and the settings described below as controls. It runs the same
+`infer.py` underneath, one clip at a time.
+
+![The CorridorKey 2.0 desktop UI](gui/screenshot.png)
+
+- **Windows:** double-click `gui/CorridorKey.bat`, or drag clips onto it
+- **Linux:** `gui/CorridorKey.sh`
+- **Any platform:** `python -m gui [clip_or_folder ...]` from the repository root
+
+Install the GUI toolkit with `pip install -r requirements-gui.txt` (the Windows launcher can also install it on first run). To add a Start Menu entry
+and a desktop shortcut with the CorridorKey icon (an applications-menu entry on
+Linux), run this once:
+
+```
+python -m gui.shortcut
+```
+
+Companion hint files are picked up the same way the drag-and-drop launcher
+finds them, and each clip's hint can be changed in the inspector.
+
+Click **Run queue** to render standalone clips. **Start OFX engine** serves the
+Resolve plugin. The viewer shows the decoded video FPS, frame count, size and
+duration; **Sequence FPS** only controls folders of still frames. The **Cutout**
+tab displays straight alpha over a checker, including ProRes 4444 output.
+
+The desktop queue is saved automatically when clips, hints, camera profiles,
+settings or job statuses change. After restarting, **Run queue** continues the
+pending clips and skips completed ones. An interrupted clip starts from its
+first frame; intermediate neural-model state is not a resumable checkpoint.
+Failed clips retain their error and can be retried with **Run again** in the
+clip's context menu. To rerender completed clips, use that same explicit action.
+Missing media stays in the queue so its drive can be reconnected.
+
+**Export queue…** saves a readable UTF-8 JSON text file with clip order, source
+and hint paths, camera profiles, render settings and statuses. **Load queue…**
+restores it, asking before replacing a nonempty queue. Loading is available when
+rendering is stopped and never starts a render automatically. Completed clips
+stay completed; running or stopped clips become pending and restart from frame
+one. The file references media and outputs; it does not copy them. Exported paths
+are absolute. If edited to be relative, paths resolve beside the queue file.
+JSON text can use a `.json` or `.txt` filename; missing media is kept in the list.
+
+If a render survives a GUI crash, the reopened app waits for it to finish and
+recovers its completion status before allowing another render. Queue state and
+the latest render log live in the application's data directory, outside the
+output folders. A second GUI cannot overwrite the same saved queue.
+
+**GPU memory → Auto** sizes each clip's window to available memory. If a render
+runs out of GPU memory, the queue pauses and leaves later clips pending; adjust
+the memory settings and use **Run again** on the failed clip before continuing.
+
+Some DNxHR 444 files use variable Adaptive Color Transform (ACT), which the
+FFmpeg decoder does not support. Such files can otherwise decode with a strong
+pink/green cast despite returning frames successfully. The app and CLI reject
+this known decoder error. Export those clips from Resolve as ProRes 4444 or EXR,
+or use the OFX effect within Resolve at a supported processing resolution.
+
+**Takes.** By default a new render replaces the previous one. Set **Keep previous
+takes** (Output folder section of the settings, default 3, 0 = off) and each
+re-render keeps the replaced outputs under `.corridorkey-takes/` in the clip's
+output folder, up to that many per clip (oldest are pruned). When a clip has
+takes the viewer shows a **Take** menu: pick one to look at it read-only, then
+**Use this take** to make it the current output again (the render it replaces
+becomes a take itself). Takes use extra disk space; the estimate line says when
+they are kept.
+
+## Camera log inputs
+
+Each queued clip can select a camera transfer function and gamut. Mathematical
+conversion feeds the model linear working RGB while preserving its HDR input
+contract. Choose processed working colour, processed camera colour, or original
+RGB with the new alpha. See [camera profiles, precision and output interpretation](docs/CAMERA_COLOR.md).
+
+**Display mapping** offers eight OpenDRT looks with a saved output scope:
+SDR working video + video checker, or preview only. EXR pixels are never
+display-mapped; working-RGB EXRs keep scene-linear HDR values.
+Alpha, original source RGB and camera-log foreground exports are not tone-mapped.
+This experimental OpenDRT integration is submitted for upstream review. License
+compatibility remains unresolved and needs review before merging or releasing
+combined packages; see the camera workflow document.
 
 ## Quick Start
 
@@ -127,6 +283,31 @@ python infer.py \
 Use this when you can provide a good matte for the first frame. The hint should
 be a single-channel matte or an image with an alpha channel: white means subject,
 black means background.
+
+#### Reference frame (`--hint_frame`)
+
+The matte does not have to belong to the first frame. Pass
+`--hint_frame N` (0-based, absolute source frame index) to say which frame the
+`--hint_first_frame` matte describes, for example the frame where the subject is
+clearest. The hint then propagates forwards and backwards from that frame:
+
+```
+python infer.py \
+  --input shot.mp4 \
+  --output_dir out_ref_frame \
+  --hint_first_frame frame_0240_matte.png \
+  --hint_frame 240
+```
+
+`N` must lie inside the processed range (`--start_frame` / `--num_frames`) and
+needs `--hint_first_frame`; with `--start_mode middle|random_middle` give an
+explicit `--start_frame`. The default `-1` is the first processed frame (the
+previous behaviour). For any other frame the stage-1 windows containing it run
+first, forward to the end of the clip, then the earlier windows run in reverse
+order with the model's own prediction carried backwards as the hint. Stage 2
+then renders every frame from the stored batons, so this mode uses a scratch
+file like `--low_vram` does. The manifest records the resolved `hint_frame`.
+In the desktop app this is the Hint frame row (Reference-frame matte hint).
 
 By default, Hann carry is enabled. This means the model uses its own predicted
 auxiliary matte from overlapping Hann windows as a continuing hint signal after
@@ -266,11 +447,11 @@ Default outputs are `alpha` and `fg`.
 Available output choices:
 
 - `alpha`: matte preview.
-- `fg`: raw foreground RGB prediction preview.
+- `fg`: processed foreground RGB with the selected despill, without alpha.
 - `checker`: predicted foreground composited over a checkerboard with customizable despill applied.
-- `cutout`: predicted foreground multiplied by predicted alpha (un-premultiplied straight color, despilled).
+- `cutout`: the same despilled foreground RGB plus predicted alpha, stored straight (un-premultiplied).
 
-`raw_fg` and `foreground` are accepted aliases for `fg`.
+`raw_fg` and `foreground` remain accepted aliases for `fg`; despill applies to them too.
 
 Select outputs explicitly:
 
@@ -285,9 +466,16 @@ Performance note: each additional output requires more GPU rendering work and
 more ffmpeg encoding. For fastest normal use, keep the default `alpha fg`. Add
 `checker` or `cutout` for review renders.
 
+### Keeping previous takes
+
+`--keep_takes N` (0-50, default 0) keeps the last N renders of a clip that a new
+render replaces, in `<output_dir>/.corridorkey-takes/`, instead of deleting them.
+With the default 0 behaviour is unchanged. Only outputs that are re-rendered are
+moved aside, and takes can be viewed and restored in the desktop app.
+
 ### Despill Strength
 
-Use `--despill_strength` (value from `0.0` for no despill to `1.0` for full despill, defaults to `0.5`) to configure the despill amount applied to the `checker` and `cutout` outputs.
+Use `--despill_strength` (value from `0.0` for no despill to `1.0` for full despill, defaults to `0.5`) to configure the despill amount applied equally to `fg`, `cutout` and `checker`, in working linear light. Foreground and Cutout share the same RGB; Cutout adds straight alpha.
 
 ```
 python infer.py \
@@ -297,13 +485,38 @@ python infer.py \
   --despill_strength 0.75
 ```
 
-### Cutout Linear
+Use `--despill_color {auto,green,blue}` (default `auto`, detected once per clip
+from the first processed frame) and `--despill_method {average,max,min}`
+(default `average`; `max` is gentler, `min` stronger). The resolved colour and
+method are recorded in the colour manifest under `despill`.
 
-By default, the straight color for the `cutout` output is in sRGB color space. If you want to export the cutout as straight scene-linear RGB instead of sRGB (common for linear VFX compositing pipelines), pass:
+### Premultiplied cutout
+
+Cutout is straight by default. `--cutout_premultiplied` multiplies the Cutout
+RGB by alpha for EXR (scene-linear) and ProRes 4444 (in the encoded sRGB or
+linear video values). It also premultiplies source RGB when
+`--color_output source_rgb` is used. The manifest records
+`alpha_mode: "premultiplied"` or `"straight"` for the cutout.
+
+### Internal resolution
+
+`--model_scale S` (0.25 to 1.0, default 1.0; 0.667 and 0.5 are typical) runs the
+model on a smaller frame for speed and memory. Alpha and foreground are
+upsampled back to the native size; `source_rgb` output keeps native source RGB
+and only upsamples alpha.
+
+### Video RGB encoding
+
+By default, working Foreground and Cutout video RGB use sRGB encoding.
+For linear RGB in both outputs, pass:
 
 ```
---cutout_linear
+--video_rgb_linear
 ```
+
+`--cutout_linear` remains an alias; the option now applies to both FG and Cutout.
+Alpha remains straight and linear. With OpenDRT enabled the linear RGB is
+**display-linear**, not scene-linear HDR. Use EXR for unclipped scene values.
 
 `--stage2_batch` controls how many final-resolution frames are run and rendered
 together in stage 2. The default is `1`, which uses the least memory and was
@@ -315,10 +528,24 @@ no slower than larger batches in our tests.
 
 ## HDR EXR Output
 
+The HDR contract below describes working-RGB EXR output. Display mapping is
+never baked into EXR. Source-colour EXR can instead preserve the selected camera
+encoding; **Original RGB + new alpha** stores decoded source RGB without a colour
+round trip through the model.
+
 By default, all outputs are ffmpeg-encoded preview videos. That path is
 display-referred: values are clipped to `[0, 1]` and quantized for video
 encoding (10-bit `yuv444p10le` x264 for `alpha`/`fg`/`checker`, ProRes 4444
 for `cutout`). HDR values above 1.0 do not survive the video path.
+
+For **ProRes 4444 MOV** for every selected result, use `--output_format prores`.
+Cutout includes straight alpha; Foreground and Alpha are separate files. In the
+desktop UI, select **Result format → ProRes 4444 · MOV**.
+
+The checkerboard review movie can use a separate format: `--preview_format video`
+writes it as MP4 even when the main result is EXR or ProRes. This is the desktop
+default. `--preview_format match` uses the main format and remains the CLI default
+for compatibility. These choices do not require a second model inference pass.
 
 For full HDR float output, pass:
 
@@ -327,7 +554,7 @@ For full HDR float output, pass:
 ```
 
 Each selected output is then written as an OpenEXR image sequence in its own
-subdirectory of the output directory (e.g. `<clip>_fg_exr/fg_000000.exr`),
+subdirectory of the output directory (e.g. `<clip>_fg_exr/<clip>_fg_000000.exr`),
 instead of a video file:
 
 - `fg`, `cutout`, and `checker` color is unclamped scene-linear RGB. Values
@@ -336,8 +563,12 @@ instead of a video file:
   display-independent coverage, not HDR data).
 - `cutout` is straight (un-premultiplied) linear RGB plus alpha in one RGBA
   EXR. `--cutout_linear` is irrelevant here: EXR output is always scene-linear.
-- `--despill_strength` applies to `cutout` and `checker` as usual, computed in
+- `--despill_strength` applies equally to `fg`, `cutout` and `checker`, computed in
   linear light.
+
+Every EXR frame includes the clip name, output kind (`alpha`, `fg`, `cutout`,
+or `checker`) and a six-digit frame number starting at `000000`. Existing
+sequences with shorter frame names remain readable; their files are not renamed.
 
 EXR pixel type defaults to `half` (float16, the VFX interchange standard).
 Half cannot represent values above 65504, so half output is clamped to the
@@ -368,7 +599,8 @@ python infer.py \
 Note that `--frame_dir_linear` matters on the input side: without it, EXR
 frames are treated as display-coded and clipped to `[0, 1]` before the model
 sees them. The runtime prints a warning if EXR input is read without the flag.
-The ffmpeg encoding options below only apply to `--output_format video`.
+The configurable ffmpeg encoding options below apply to the MP4 outputs,
+including `--preview_format video`. ProRes uses a fixed 4444 encoder profile.
 
 ## Video Encoding
 
@@ -499,6 +731,14 @@ python infer.py \
   --num_frames 100 \
   --start_mode middle
 ```
+
+Use `--start_frame N` (0-based) to pick an exact range instead:
+`[N, N + num_frames)`, or to the end when `--num_frames` is not set. It works
+for videos and frame folders and overrides `--start_mode`. A
+`--hint_first_frame` matte applies to the first processed frame (or the
+frame given by `--hint_frame`) and
+`--hint_video` is offset by the same amount. Output frames are numbered from 0;
+the manifest records the source `start_frame`.
 
 `--start_mode` choices:
 
