@@ -105,8 +105,10 @@ def _stream(tmp_path, T, chunk, stride, *, hint_index=None, hint_value=0.7,
         carry_hint_quality=0.5, on_baton_frames=on_baton, **kwargs)
     batons = None
     if on_baton is None:
+        # Do not keep a mapping alive across subsequent calls which recreate
+        # the same fixture file: Windows cannot truncate an open mapping.
         batons = np.asarray(np.memmap(baton_path, dtype=np.float16, mode="r",
-                                      shape=(T, 1, H // 16, W // 16)))
+                                      shape=(T, 1, H // 16, W // 16))).copy()
     if cached_foundations:
         assert sorted(model.stage1.foundation_frames) == list(range(T))
     return model.stage1.calls, batons

@@ -160,12 +160,14 @@ jobs:
         shell: pwsh
         env:
           QT_QPA_PLATFORM: offscreen
+          OPENCV_IO_ENABLE_OPENEXR: '1'
         run: ./scripts/build_windows.ps1
       - name: Test relocated Windows package
         timeout-minutes: 10
         shell: pwsh
         env:
           QT_QPA_PLATFORM: offscreen
+          OPENCV_IO_ENABLE_OPENEXR: '1'
         run: |
           $ErrorActionPreference = 'Stop'
           $Target = Join-Path $env:RUNNER_TEMP 'Relocated app'

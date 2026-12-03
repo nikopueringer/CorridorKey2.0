@@ -1,5 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+# OpenCV's Windows CRT must receive this before Python starts.
+$env:OPENCV_IO_ENABLE_OPENEXR = '1'
 $Root = Split-Path $PSScriptRoot -Parent
 $Dist = Join-Path $Root 'dist'
 $Bundle = Join-Path $Dist 'CorridorKey-Windows-x64'
@@ -37,7 +39,8 @@ git -C $Root rev-parse HEAD | Set-Content -Encoding ascii "$Bundle/SOURCE_COMMIT
 uv pip freeze --python $Python | Out-File -Encoding utf8 "$Bundle/DEPENDENCIES.txt"
 @'
 @echo off
-"%~dp0Python\pythonw.exe" "%~dp0packaging\windows\launch.py" %*
+set OPENCV_IO_ENABLE_OPENEXR=1
+start "" "%~dp0Python\pythonw.exe" "%~dp0packaging\windows\launch.py" %*
 '@ | Set-Content -Encoding ascii "$Bundle/CorridorKey.cmd"
 & $Python "$Bundle/packaging/windows/launch.py" --self-test
 if ($LASTEXITCODE -ne 0) { throw 'Windows self-test failed' }

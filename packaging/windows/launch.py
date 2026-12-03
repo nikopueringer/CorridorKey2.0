@@ -19,6 +19,7 @@ if '--self-test' in sys.argv:
     from gui.main_window import MainWindow
     from corridorkey.display_mapping import map_scene_to_display
     import numpy as np
+    import cv2
     assert sys.platform == 'win32'
     assert torch.version.cuda is not None, 'CUDA-enabled PyTorch required'
     for tool in ('ffmpeg', 'ffprobe'):
@@ -26,6 +27,10 @@ if '--self-test' in sys.argv:
     assert np.isfinite(map_scene_to_display(np.ones((4, 3), np.float32))).all()
     app = QApplication([])
     with tempfile.TemporaryDirectory() as temp:
+        exr = str(Path(temp) / 'roundtrip.exr')
+        pixels = np.full((4, 4, 3), 0.25, np.float32)
+        assert cv2.imwrite(exr, pixels)
+        np.testing.assert_array_equal(cv2.imread(exr, cv2.IMREAD_UNCHANGED), pixels)
         window = MainWindow(session_path=Path(temp) / 'queue.json')
         window.show(); app.processEvents(); window.close(); app.processEvents()
     subprocess.run([sys.executable, str(source / 'infer.py'), '--help'], check=True)
