@@ -1032,7 +1032,7 @@ class ThreadedVideoWriter(_QueuedWriter):
                 try:
                     if item is None:
                         return
-                    self.proc.stdin.write(item.tobytes())
+                    self.proc.stdin.write(memoryview(item))
                     self.written_frames += item.shape[0]
                 finally:
                     self.q.task_done()

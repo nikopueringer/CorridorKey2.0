@@ -15,7 +15,7 @@ SOURCE_SHA256 = "75f73562c4b93ea8e9827939a34b4232f169e73816a10261bfe208863b15202
 
 
 def require_cxx17() -> str:
-    selected = os.environ.get("CXX", "c++")
+    selected = os.environ.get("CXX", "clang++" if sys.platform == "win32" else "c++")
     compiler = shutil.which(selected)
     if not compiler:
         raise SystemExit(
@@ -44,8 +44,8 @@ def main(argv=None):
     check_only = args == ["--check-compiler"]
     if args and not check_only:
         raise SystemExit("Usage: build_opendrt.py [--check-compiler]")
-    if sys.platform not in ("linux", "darwin"):
-        raise SystemExit("The OpenDRT preview adapter supports Linux and macOS.")
+    if sys.platform not in ("linux", "darwin", "win32"):
+        raise SystemExit("The OpenDRT preview adapter supports Linux, macOS and Windows.")
     compiler = require_cxx17()
     if check_only:
         print(f"C++17 compiler ready: {compiler}")
@@ -56,11 +56,13 @@ def main(argv=None):
     build = ROOT / "corridorkey/native/build"
     build.mkdir(parents=True, exist_ok=True)
     machine = platform.machine().lower() or "unknown"
-    target = build / f"opendrt-{sys.platform}-{machine}.so"
+    suffix = "dll" if sys.platform == "win32" else "so"
+    target = build / f"opendrt-{sys.platform}-{machine}.{suffix}"
     with tempfile.TemporaryDirectory(prefix="opendrt-", dir=build) as temp:
         output = Path(temp) / target.name
         subprocess.run([
-            compiler, "-std=c++17", "-O3", "-fPIC", "-pthread", "-ffp-contract=off",
+            compiler, "-std=c++17", "-O3", "-ffp-contract=off",
+            *(["-fPIC", "-pthread"] if sys.platform != "win32" else []),
             "-dynamiclib" if sys.platform == "darwin" else "-shared",
             *(["-mmacosx-version-min=15.0"] if sys.platform == "darwin" else []),
             str(ROOT / "corridorkey/native/opendrt.cpp"), "-o", str(output),

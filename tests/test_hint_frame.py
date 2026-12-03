@@ -27,7 +27,8 @@ class _Stage1(nn.Module):
         self.calls = []
 
     def forward(self, rgb, hint, moge, cradio_feat=None, rvm_feat=None,
-                t_stride=1.0, hint_quality=None):
+                t_stride=1.0, hint_quality=None, return_bottleneck=True,
+                aux_start=0, aux_end=None, aux_alpha_only=False):
         n = len(self.calls) + 1
         t0 = int(round(float(rgb[0, 0, 0, 0, 0]) * 1000))
         T = rgb.shape[1]
@@ -35,10 +36,11 @@ class _Stage1(nn.Module):
             "t0": t0, "T": T,
             "hint": hint[0, :, 0, 0, 0].float().clone(),
             "quality": hint_quality[0].float().clone(),
+            "features": moge[0, :, 0, 0, 0].float().clone(),
         })
         baton = rgb[:, :, :1, ::16, ::16].float()
         aux = torch.full((1, T, 1, H // 16, W // 16), 0.1 * n)
-        return {"baton": baton, "aux": aux}
+        return {"baton": baton, "aux": aux[:, aux_start:aux_end] if aux_start is not None else None}
 
 
 class _Model(nn.Module):
@@ -71,7 +73,7 @@ class _Reader:
 
 
 def _stream(tmp_path, T, chunk, stride, *, hint_index=None, hint_value=0.7,
-            carry=True, on_baton=None):
+            carry=True, on_baton=None, cached_foundations=False):
     model = _Model()
     meta = {"num_frames": T, "shape_hw": (H, W)}
     paths = {
@@ -80,6 +82,15 @@ def _stream(tmp_path, T, chunk, stride, *, hint_index=None, hint_value=0.7,
     }
     for key in ("moge", "cradio"):
         np.memmap(paths[key], dtype=np.float32, mode="w+", shape=(T, 1, 1, 1)).flush()
+    if cached_foundations:
+        class Foundations(nn.Module):
+            def forward(self, *, rgb_cradio, rgb_moge):
+                values = rgb_cradio[:, :1, :1, :1]
+                model.stage1.foundation_frames.extend(round(float(v) * 1000) for v in values.flatten())
+                return {"cradio": values, "moge": rgb_moge[:, :1, :1, :1]}
+        model.foundations = Foundations()
+        model.stage1.foundation_frames = []
+        paths = None
     baton_path = tmp_path / "baton.f16"
     kwargs = {}
     if hint_index is not None:
@@ -96,6 +107,8 @@ def _stream(tmp_path, T, chunk, stride, *, hint_index=None, hint_value=0.7,
     if on_baton is None:
         batons = np.asarray(np.memmap(baton_path, dtype=np.float16, mode="r",
                                       shape=(T, 1, H // 16, W // 16)))
+    if cached_foundations:
+        assert sorted(model.stage1.foundation_frames) == list(range(T))
     return model.stage1.calls, batons
 
 
@@ -354,3 +367,13 @@ def test_infer_cli_hint_frame_validation(monkeypatch, tmp_path, capsys):
     assert "explicit --start_frame" in run(
         "--hint_frame", "9", "--hint_first_frame", "m.png", "--start_mode", "middle")
     assert ">= 0" in run("--hint_frame", "-5")
+
+
+@pytest.mark.parametrize("hint_index", [None, 0, 1, 6, 11])
+@pytest.mark.parametrize("chunk,stride", [(4,2),(5,2),(4,4)])
+def test_foundation_cache_visits_each_frame_once_in_both_directions(tmp_path, monkeypatch, hint_index, chunk, stride):
+    monkeypatch.setattr(runtime, "_build_foundation_inputs", lambda x: (x,x))
+    calls,_ = _stream(tmp_path,12,chunk,stride,hint_index=hint_index,cached_foundations=True)
+    for c in calls:
+        torch.testing.assert_close(c["features"], torch.arange(c["t0"],c["t0"]+c["T"]).float()/1000,
+                                   atol=1e-5,rtol=1e-5)

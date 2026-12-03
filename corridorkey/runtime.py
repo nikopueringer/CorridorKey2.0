@@ -507,6 +507,8 @@ def _phase1_setup(model, *, stage1_on_gpu: bool = True):
         # whole render (and across calls, e.g. the per-frame OFX worker); only
         # modules left elsewhere by an earlier low-VRAM run are moved.
         _move_if_needed(model.foundations, device)
+        if getattr(model.foundations, "rvm", None) is not None:
+            _move_if_needed(model.foundations.rvm, device)
         _move_if_needed(model.stage1, device)
         if _move_if_needed(model.stage2, device):
             empty_cache(device)
@@ -635,6 +637,14 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
         hint_reader = make_hint_reader(full_hint_video_path, meta)
     carry_cache = {}
     stage2_frame_cache = {}
+    # Last use in execution order, not timeline order: a reference-frame run
+    # keeps the pivot overlap while visiting later windows, then walks backward.
+    # Only overlap features live on CPU; unique frames never enter the cache.
+    feature_last_use = {}
+    for step_, i_ in enumerate(order):
+        for t_ in range(starts[i_], min(starts[i_] + chunk, T_all)):
+            feature_last_use[t_] = step_
+    vfm_cache = {}
 
     def flush_before(t_limit: int):
         ready = []
@@ -694,15 +704,46 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
             hint_quality_c = hint_quality_cpu.to(device, non_blocking=device.type == "cuda")
             ff = rgb_radio = rgb_moge = None
             if foundation_paths is None:
-                rgb_found = display_chunk.unsqueeze(0).to(device, non_blocking=device.type == "cuda")
-                rgb_radio, rgb_moge = _build_foundation_inputs(rgb_found)
-                with torch.autocast(device.type, dtype=torch.bfloat16):
-                    ff = model.foundations(
-                        rgb_cradio=rgb_radio.reshape(Tc, 3, *rgb_radio.shape[-2:]),
-                        rgb_moge=rgb_moge.reshape(Tc, 3, *rgb_moge.shape[-2:]),
-                    )
-                cradio_feat = ff["cradio"].reshape(1, Tc, -1, H // 64, W // 64)
-                moge_feat = ff["moge"].reshape(1, Tc, -1, H // 64, W // 64)
+                missing = [j for j in range(Tc) if t0 + j not in vfm_cache]
+                if missing:
+                    rgb_found = display_chunk[missing].unsqueeze(0).to(
+                        device, non_blocking=device.type == "cuda")
+                    rgb_radio, rgb_moge = _build_foundation_inputs(rgb_found)
+                    with torch.autocast(device.type, dtype=torch.bfloat16):
+                        ff = model.foundations(
+                            rgb_cradio=rgb_radio.reshape(len(missing), 3, *rgb_radio.shape[-2:]),
+                            rgb_moge=rgb_moge.reshape(len(missing), 3, *rgb_moge.shape[-2:]),
+                        )
+                    del rgb_found, rgb_radio, rgb_moge
+                if len(missing) == Tc:
+                    cradio_feat, moge_feat = ff["cradio"].unsqueeze(0), ff["moge"].unsqueeze(0)
+                else:
+                    cached = [j for j in range(Tc) if t0 + j in vfm_cache]
+                    features = []
+                    for axis, key in enumerate(("cradio", "moge")):
+                        reused = torch.stack([vfm_cache[t0 + j][axis] for j in cached]).to(device)
+                        full = reused.new_empty((Tc, *reused.shape[1:]))
+                        full[cached] = reused
+                        if missing:
+                            full[missing] = ff[key]
+                        features.append(full.unsqueeze(0))
+                    cradio_feat, moge_feat = features
+                    del features, full, reused
+                keep = [(j, t0 + j) for j in range(Tc) if feature_last_use[t0 + j] > step
+                        and t0 + j not in vfm_cache]
+                if keep:
+                    indices = [j for j, _ in keep]
+                    c_cpu = cradio_feat[0, indices].cpu()
+                    m_cpu = moge_feat[0, indices].cpu()
+                    for pos, (_, absolute) in enumerate(keep):
+                        # Clone each frame so an expired slice cannot retain a
+                        # whole window's storage (especially at the pivot).
+                        vfm_cache[absolute] = (c_cpu[pos].clone(), m_cpu[pos].clone())
+                    del c_cpu, m_cpu
+                for absolute in list(vfm_cache):
+                    if feature_last_use[absolute] <= step:
+                        del vfm_cache[absolute]
+
             else:
                 moge_feat = torch.from_numpy(np.asarray(moge_map[t0:t1]).copy())
                 moge_feat = moge_feat.unsqueeze(0).to(device, non_blocking=device.type == "cuda").float()
@@ -712,22 +753,36 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
             if rvm_map is not None:
                 rvm_feat = torch.from_numpy(np.asarray(rvm_map[t0:t1]).copy())
                 rvm_feat = rvm_feat.unsqueeze(0).to(device, non_blocking=device.type == "cuda").float()
+            next_start = starts[i + 1] if i + 1 < len(starts) else T_all
+            forward_start = max(t0, next_start) if forward else t1
+            backward_end = (min(starts[i - 1] + chunk, t1)
+                            if hint_k > 0 and i <= first_hint_window and i > 0 else t0)
+            carry_ranges = []
+            if carry_hint_from_aux:
+                if forward_start < t1:
+                    carry_ranges.append((forward_start, t1))
+                if backward_end > t0:
+                    carry_ranges.append((t0, backward_end))
+            aux_start = min((a for a, _ in carry_ranges), default=t0) - t0
+            aux_end = max((b for _, b in carry_ranges), default=t0) - t0
             with torch.autocast(device.type, dtype=torch.bfloat16):
                 s1 = model.stage1(
                     rgb_c, hint_c, moge_feat, cradio_feat=cradio_feat,
                     rvm_feat=rvm_feat, t_stride=1.0,
                     hint_quality=hint_quality_c,
+                    return_bottleneck=False, aux_alpha_only=True,
+                    aux_start=aux_start if carry_ranges else None, aux_end=aux_end,
                 )
             baton_gpu = s1["baton"][0].float()
-            if carry_hint_from_aux:
+            if carry_ranges:
                 aux_alpha = s1["aux"][0, :, 0:1].float()
                 aux_full = F.interpolate(
                     aux_alpha, size=(H, W), mode="bilinear",
                     align_corners=False).clamp(0.0, 1.0)
                 aux_cpu = aux_full.to("cpu", dtype=torch.bfloat16)
                 if forward:
-                    for j, t_abs in enumerate(range(t0, t1)):
-                        carry_cache[t_abs] = aux_cpu[j].clone()
+                    for t_abs in range(forward_start, t1):
+                        carry_cache[t_abs] = aux_cpu[t_abs - t0 - aux_start].clone()
                     next_start = starts[i + 1] if i + 1 < len(starts) else T_all
                     for old_t in [k for k in carry_cache if k < next_start]:
                         del carry_cache[old_t]
@@ -736,7 +791,7 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
                     # shares with this one.
                     back_cache.clear()
                     for t_abs in range(t0, min(starts[i - 1] + chunk, T_all)):
-                        back_cache[t_abs] = aux_cpu[t_abs - t0].clone()
+                        back_cache[t_abs] = aux_cpu[t_abs - t0 - aux_start].clone()
                 del aux_alpha, aux_full, aux_cpu
             w = taper_weights(Tc, overlap, is_first=(i == 0),
                               is_last=(i == len(starts) - 1),
@@ -1374,6 +1429,8 @@ def _run_inference_once(model, input_path: str, output_dir: str, cfg: InferenceC
                 model, input_path, meta, rvm_path,
                 chunk=max(1, min(int(cfg.hann_chunk), 8)),
                 reader_kind=reader_kind)
+            model.foundations.rvm.cpu()
+            empty_cache(device)
             rvm_feat_path = rvm_path
         else:
             rvm_feat_path = None

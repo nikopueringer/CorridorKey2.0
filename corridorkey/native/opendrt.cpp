@@ -72,11 +72,16 @@ static void render(const float* source, float* dest, std::size_t begin, std::siz
     }
 }
 
-extern "C" int ck_opendrt_abi() { return 2; }
-extern "C" const char* ck_opendrt_source_sha256() {
+#ifdef _WIN32
+#define CK_EXPORT extern "C" __declspec(dllexport)
+#else
+#define CK_EXPORT extern "C"
+#endif
+CK_EXPORT int ck_opendrt_abi() { return 2; }
+CK_EXPORT const char* ck_opendrt_source_sha256() {
     return "75f73562c4b93ea8e9827939a34b4232f169e73816a10261bfe208863b152026";
 }
-extern "C" int ck_opendrt_render(const float* source, float* dest, std::size_t pixels, int look) {
+CK_EXPORT int ck_opendrt_render(const float* source, float* dest, std::size_t pixels, int look) {
     if (!source || !dest || look < 0 || look > 7) return -1;
     constexpr decltype(&render<0>) presets[] = {
         render<0>, render<1>, render<2>, render<3>, render<4>, render<5>, render<6>, render<7>};

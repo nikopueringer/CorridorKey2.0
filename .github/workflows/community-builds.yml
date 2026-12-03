@@ -3,7 +3,7 @@ name: Community desktop builds
 on:
   workflow_dispatch:
   push:
-    branches: [feat/linux-resolve-ofx]
+    branches: [feat/linux-resolve-ofx, codex/perf-vfm-attention-windows]
 
 permissions:
   contents: read
@@ -143,4 +143,44 @@ jobs:
           name: CorridorKeyLinux-ofx-x86_64
           path: dist/CorridorKeyLinux-ofx-x86_64.tar.gz
           if-no-files-found: error
+          retention-days: 30
+
+  windows-app:
+    name: Windows x64 desktop (CUDA 12.8)
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: FedericoCarboni/setup-ffmpeg@v3
+        with:
+          ffmpeg-version: '7.1.1'
+      - name: Build standalone Windows package
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: ./scripts/build_windows.ps1
+      - name: Test relocated Windows package
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $Target = Join-Path $env:RUNNER_TEMP 'Relocated app'
+          Expand-Archive dist/CorridorKey-Windows-x64.zip $Target
+          Remove-Item -Recurse -Force dist/CorridorKey-Windows-x64
+          $App = Join-Path $Target 'CorridorKey-Windows-x64'
+          & "$App/Python/python.exe" "$App/packaging/windows/launch.py" --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Relocated self-test failed' }
+          uv pip install --python "$App/Python/python.exe" --system pytest
+          Set-Location "$App/src"
+          & "$App/Python/python.exe" -m pytest -q tests/test_hint_frame.py tests/test_inference_optimizations.py tests/test_writer_safety.py tests/test_queue_session.py tests/test_queue_recovery.py tests/test_takes.py tests/test_camera_color.py
+          if ($LASTEXITCODE -ne 0) { throw 'Windows tests failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CorridorKey-Windows-x64
+          path: dist/CorridorKey-Windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
           retention-days: 30

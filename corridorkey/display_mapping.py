@@ -25,7 +25,8 @@ PRESET_OPTIONS = [("OpenDRT · " + key.removeprefix("opendrt_").title(), key)
 def library_name() -> str:
     """Platform-tagged name, so Linux and macOS builds can share one checkout."""
     machine = platform.machine().lower() or "unknown"
-    return f"opendrt-{sys.platform}-{machine}.so"
+    suffix = "dll" if sys.platform == "win32" else "so"
+    return f"opendrt-{sys.platform}-{machine}.{suffix}"
 
 
 def _candidates() -> list[Path]:
