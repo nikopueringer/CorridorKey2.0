@@ -29,6 +29,12 @@ foreach ($Name in @('ffmpeg', 'ffprobe')) {
     Copy-Item (Get-Command "$Name.exe").Source "$Bundle/tools/$Name.exe"
 }
 Copy-Item "$Source/packaging/windows/README.txt" "$Bundle/README.txt"
+Copy-Item "$Source/third_party/opendrt/LICENSE" "$Bundle/tools/COPYING.GPLv3"
+Copy-Item "$Source/packaging/windows/FFmpeg-NOTICE.txt" "$Bundle/tools/FFmpeg-NOTICE.txt"
+& "$Bundle/tools/ffmpeg.exe" -version | Out-File -Encoding utf8 "$Bundle/tools/FFmpeg-build.txt"
+& "$Bundle/tools/ffmpeg.exe" -L 2>&1 | Out-File -Encoding utf8 "$Bundle/tools/FFmpeg-license.txt"
+git -C $Root rev-parse HEAD | Set-Content -Encoding ascii "$Bundle/SOURCE_COMMIT.txt"
+uv pip freeze --python $Python | Out-File -Encoding utf8 "$Bundle/DEPENDENCIES.txt"
 @'
 @echo off
 "%~dp0Python\pythonw.exe" "%~dp0packaging\windows\launch.py" %*
@@ -38,3 +44,6 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows self-test failed' }
 # Store large already-compressed binaries quickly; upload-artifact compresses.
 & 7z a -tzip -mx=1 "$Dist/CorridorKey-Windows-x64.zip" "$Bundle"
 if ($LASTEXITCODE -ne 0) { throw 'Archiving failed' }
+
+$Hash = (Get-FileHash "$Dist/CorridorKey-Windows-x64.zip" -Algorithm SHA256).Hash.ToLower()
+"$Hash  CorridorKey-Windows-x64.zip" | Set-Content -Encoding ascii "$Dist/CorridorKey-Windows-x64.zip.sha256"

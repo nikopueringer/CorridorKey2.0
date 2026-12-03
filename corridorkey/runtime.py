@@ -793,6 +793,8 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
                     for t_abs in range(t0, min(starts[i - 1] + chunk, T_all)):
                         back_cache[t_abs] = aux_cpu[t_abs - t0 - aux_start].clone()
                 del aux_alpha, aux_full, aux_cpu
+            elif forward:
+                carry_cache.clear()
             w = taper_weights(Tc, overlap, is_first=(i == 0),
                               is_last=(i == len(starts) - 1),
                               device="cpu", dtype=torch.float32)

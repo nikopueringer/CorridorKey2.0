@@ -773,6 +773,9 @@ class Stage1(nn.Module):
         """Returns dict with:
             baton: (B, T, d_16, H/16, W/16)  — feeds stage 2
             aux:   (B, T, 4, H/2, W/2)       — stage-1 supervised output
+
+        Inference callers may omit the bottleneck and request alpha-only aux
+        over [aux_start:aux_end]; aux_start=None skips the aux head entirely.
         """
         B, T, _, H, W = rgb.shape
         assert H % 64 == 0 and W % 64 == 0, (

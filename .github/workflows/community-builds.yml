@@ -175,12 +175,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Relocated self-test failed' }
           uv pip install --python "$App/Python/python.exe" --system --break-system-packages pytest
           Set-Location "$App/src"
-          & "$App/Python/python.exe" -m pytest -q tests/test_hint_frame.py tests/test_inference_optimizations.py tests/test_writer_safety.py tests/test_queue_session.py tests/test_queue_recovery.py tests/test_takes.py tests/test_camera_color.py
+          & "$App/Python/python.exe" -m pytest -q tests/test_hint_frame.py tests/test_inference_optimizations.py tests/test_writer_safety.py tests/test_queue_session.py tests/test_queue_recovery.py tests/test_takes.py tests/test_camera_color_review.py
           if ($LASTEXITCODE -ne 0) { throw 'Windows tests failed' }
       - uses: actions/upload-artifact@v4
         with:
           name: CorridorKey-Windows-x64
-          path: dist/CorridorKey-Windows-x64.zip
+          path: |
+            dist/CorridorKey-Windows-x64.zip
+            dist/CorridorKey-Windows-x64.zip.sha256
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
