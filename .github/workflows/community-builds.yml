@@ -155,7 +155,7 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
       - uses: FedericoCarboni/setup-ffmpeg@v3
         with:
-          ffmpeg-version: '7.1.1'
+          ffmpeg-version: '9.1'
       - name: Build standalone Windows package
         shell: pwsh
         env:
