@@ -727,6 +727,31 @@ class Stage1(nn.Module):
                 f"hint_quality shape {tuple(q.shape)} != hint B,T {tuple(hint.shape[:2])}")
         return q.clamp_(-1.0, 1.0)
 
+    def _run_aux_depatchify(
+        self,
+        baton_flat: torch.Tensor,
+        *,
+        alpha_only: bool,
+    ) -> torch.Tensor:
+        dep = self.aux_depatchify
+        if alpha_only and dep.fourier is None:
+            if dep.deconv is not None:
+                w = dep.deconv.weight[:, 0:1]
+                b = dep.deconv.bias[0:1] if dep.deconv.bias is not None else None
+                return F.conv_transpose2d(
+                    baton_flat, w, b,
+                    stride=dep.deconv.stride, padding=dep.deconv.padding,
+                )
+            if dep.linear is not None:
+                r2 = dep.r * dep.r
+                w = dep.linear.weight[:r2]
+                b = dep.linear.bias[:r2] if dep.linear.bias is not None else None
+                from .mps_linear import linear
+                y = linear(baton_flat.permute(0, 2, 3, 1), w, b)
+                return F.pixel_shuffle(y.permute(0, 3, 1, 2).contiguous(), dep.r)
+        out = dep(baton_flat)
+        return out[:, 0:1] if alpha_only else out
+
     def forward(
         self,
         rgb: torch.Tensor,         # (B, T, 3, H, W) signed asinh encoded scene-linear RGB
@@ -740,10 +765,17 @@ class Stage1(nn.Module):
         mae_vfm_mask_64: 'torch.Tensor | None' = None,  # (B,T,1,H/64,W/64)
         hint_quality: 'torch.Tensor | None' = None,  # (B,T), -1=decide subject, 0=no frame hint, 1=perfect
         recurrent_states: 'tuple[torch.Tensor | None, ...] | None' = None,
+        return_bottleneck: bool = True,
+        aux_start: int | None = 0,
+        aux_end: int | None = None,
+        aux_alpha_only: bool = False,
     ) -> dict:
         """Returns dict with:
             baton: (B, T, d_16, H/16, W/16)  — feeds stage 2
             aux:   (B, T, 4, H/2, W/2)       — stage-1 supervised output
+
+        Inference callers may omit the bottleneck and request alpha-only aux
+        over [aux_start:aux_end]; aux_start=None skips the aux head entirely.
         """
         B, T, _, H, W = rgb.shape
         assert H % 64 == 0 and W % 64 == 0, (
@@ -874,7 +906,7 @@ class Stage1(nn.Module):
         del f_64
 
         bottleneck_out = None
-        if self.bottleneck_head_stride is not None:
+        if return_bottleneck and self.bottleneck_head_stride is not None:
             f_64_head = f_64_chw.reshape(BT, self.d_64, H // 64, W // 64)
             raw = self.bottleneck_depatchify(f_64_head)
             del f_64_head
@@ -907,12 +939,17 @@ class Stage1(nn.Module):
         # Aux head: /16 baton → /2 pred (α, FG). With production dims and
         # non-overlap patching, FG is the exact area-downsampled inverse of
         # the stem RGB patch basis at init; alpha remains zero.
-        BT = B * T
-        baton_flat = baton.reshape(BT, self.d_16, H // 16, W // 16)
-        aux_raw = self.aux_depatchify(baton_flat)                  # (BT, 4, H/2, W/2)
-        del baton_flat
-        aux_out = aux_raw.reshape(B, T, 4, H // 2, W // 2)
-        del aux_raw
+        aux_out = None
+        if aux_start is not None:
+            baton_aux = baton[:, aux_start:aux_end]
+            T_aux = baton_aux.shape[1]
+            if T_aux > 0:
+                baton_flat = baton_aux.reshape(B * T_aux, self.d_16, H // 16, W // 16)
+                aux_raw = self._run_aux_depatchify(
+                    baton_flat, alpha_only=aux_alpha_only)
+                del baton_flat
+                aux_out = aux_raw.reshape(B, T_aux, aux_raw.shape[1], H // 2, W // 2)
+                del aux_raw
 
         out = {'baton': baton, 'aux': aux_out, 'bottleneck': bottleneck_out}
         if recurrent_states_out is not None:

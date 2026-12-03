@@ -41,7 +41,8 @@ class DownloadDialog(QDialog):
         self.resize(720, 420)
         self.root = root
         self.proc = QProcess(self)
-        self.proc.setUnixProcessParameters(QProcess.UnixProcessFlag.CreateNewSession)
+        if sys.platform != "win32":
+            self.proc.setUnixProcessParameters(QProcess.UnixProcessFlag.CreateNewSession)
         self.proc.setWorkingDirectory(str(ROOT))
         self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         env = QProcessEnvironment.systemEnvironment()
@@ -97,7 +98,7 @@ class DownloadDialog(QDialog):
         if self.proc.state() != QProcess.ProcessState.NotRunning:
             pid = self.proc.processId()
             try:
-                if pid and os.getpgid(pid) == pid:
+                if sys.platform != "win32" and pid and os.getpgid(pid) == pid:
                     os.killpg(pid, signal.SIGKILL)
                 else:
                     self.proc.kill()
@@ -110,8 +111,10 @@ class DownloadDialog(QDialog):
 def prepare() -> bool:
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         QMessageBox.information(None, "FFmpeg is required",
-                                "Install FFmpeg in Terminal with:\n\nbrew install ffmpeg\n\n"
-                                "Then open CorridorKey again. Homebrew is available at https://brew.sh.")
+                                ("The bundled FFmpeg tools are missing. Extract the complete Windows ZIP again."
+                                 if sys.platform == "win32" else
+                                 "Install FFmpeg in Terminal with:\n\nbrew install ffmpeg\n\n"
+                                 "Then open CorridorKey again. Homebrew is available at https://brew.sh."))
         return False
     root = Path(os.environ["CORRIDORKEY_ASSET_ROOT"]).expanduser()
     if assets_present(root):

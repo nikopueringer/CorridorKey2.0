@@ -11,6 +11,14 @@ from torch import nn
 from torch.nn import functional as F
 
 
+def linear(input: torch.Tensor, weight: torch.Tensor, bias=None) -> torch.Tensor:
+    """Functional Linear with the same Metal bias workaround as loaded modules."""
+    if input.device.type == "mps" and bias is not None:
+        output = F.linear(input, weight, None)
+        return output + bias.to(dtype=output.dtype)
+    return F.linear(input, weight, bias)
+
+
 def _linear_forward(module: nn.Linear, input: torch.Tensor) -> torch.Tensor:
     if input.device.type != "mps" or module.bias is None:
         return nn.Linear.forward(module, input)

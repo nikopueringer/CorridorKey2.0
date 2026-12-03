@@ -237,3 +237,46 @@ def test_explicit_prores_preserves_rgb_and_straight_alpha(tmp_path, channels):
     ])
     decoded = np.frombuffer(data, dtype="<u2").reshape(frames.shape).astype(np.float32) / 65535
     np.testing.assert_allclose(decoded, frames.astype(np.float32) / 65535, atol=.01)
+
+
+def test_late_parallel_exr_failure_wakes_idle_dispatcher(monkeypatch, tmp_path):
+    entered, fail = threading.Event(), threading.Event()
+    error = OSError('late EXR write failure')
+
+    def fail_imwrite(*args, **kwargs):
+        entered.set()
+        assert fail.wait(3)
+        raise error
+
+    monkeypatch.setattr('corridorkey.video_io.cv2.imwrite', fail_imwrite)
+    writer = ExrSequenceWriter(str(tmp_path / 'late-error'), 25, (2, 2), workers=2)
+    writer.write_many(_float_frames())
+    assert entered.wait(2)
+    # The dispatcher has handed the batch to its pool and passed its error
+    # check, but the actual file write has not completed yet.
+    deadline = time.monotonic() + 2
+    while writer.q.unfinished_tasks and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert writer.q.unfinished_tasks == 0
+    fail.set()
+    deadline = time.monotonic() + 2
+    while writer.err is None and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert writer.err is error
+    errors = []
+
+    def close():
+        try:
+            writer.release(abort=True)
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=close, daemon=True)
+    thread.start(); thread.join(2)
+    stuck = thread.is_alive()
+    if stuck:  # Keep a regression failure from leaving live test workers.
+        writer.q.put(None)
+        thread.join(2)
+    assert not stuck, 'release stranded the EXR dispatcher after its pool failed'
+    assert errors == [error]
+    assert not writer.thread.is_alive()

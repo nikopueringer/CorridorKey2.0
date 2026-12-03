@@ -168,6 +168,8 @@ class MainWindow(QMainWindow):
         self.clip_box.current_frame_provider = self._viewer_frame
         self.viewer.set_live_preview(self._live_params, lambda: self.engine.ready,
                                      self._request_engine_for_preview)
+        if sys.platform == "win32":
+            self.viewer.live_button.hide()
         self.log = QPlainTextEdit()
         self.log.setObjectName("log")
         self.log.setReadOnly(True)

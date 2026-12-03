@@ -57,8 +57,10 @@ class _QueuedWriter:
                 self.err = exc
 
     def _enqueue(self, item, *, internal: bool = False):
+        # A late parallel EXR failure can leave the dispatcher asleep in get().
+        # Its shutdown sentinel must still be delivered after recording an error.
         while True:
-            if self.err is not None:
+            if self.err is not None and not internal:
                 raise self.err
             if self._closing and not internal:
                 raise RuntimeError("writer is closing")
@@ -71,7 +73,7 @@ class _QueuedWriter:
                 # A worker may fail and free a queue slot between our poll and
                 # this put. Do not report success for an item accepted only
                 # because a failed worker began draining its pending queue.
-                if self.err is not None:
+                if self.err is not None and not internal:
                     self._drain_pending()
                     raise self.err
                 if self._closing and not internal:
@@ -1032,7 +1034,7 @@ class ThreadedVideoWriter(_QueuedWriter):
                 try:
                     if item is None:
                         return
-                    self.proc.stdin.write(item.tobytes())
+                    self.proc.stdin.write(memoryview(item))
                     self.written_frames += item.shape[0]
                 finally:
                     self.q.task_done()

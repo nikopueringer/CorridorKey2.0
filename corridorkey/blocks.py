@@ -975,6 +975,93 @@ def _sdpa_with_region_groups(
     return out
 
 
+def _has_fused_sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> bool:
+    """Check actual kernel eligibility; enabled flags alone do not ensure fusion.
+
+    MPS retains the bounded query path (including optional native attention).
+    """
+    if not q.is_cuda or q.dtype not in (torch.float16, torch.bfloat16):
+        return False
+    params = torch.backends.cuda.SDPAParams(q, k, v, None, 0.0, False, False)
+    return any(check(params) for check in (
+        torch.backends.cuda.can_use_flash_attention,
+        torch.backends.cuda.can_use_efficient_attention,
+        torch.backends.cuda.can_use_cudnn_attention,
+    ))
+
+
+def _sdpa_padded_windows(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    T_w: int,
+    H: int,
+    W: int,
+    H_w: int,
+    W_w: int,
+    start: int = 0,
+) -> torch.Tensor:
+    """Unmasked SDPA on bottom/right-padded unshifted Swin windows.
+
+    Real queries only attend to real keys and padded outputs are cropped after
+    unpartitioning, so each edge shape can run unmasked SDPA over its valid
+    rectangle instead of passing a boolean mask that disables FlashAttention.
+    """
+    M, heads, _, D = q.shape
+    nH_w = (H + H_w - 1) // H_w
+    nW_w = (W + W_w - 1) // W_w
+    n_per_b = nH_w * nW_w
+    rem_h = H - (nH_w - 1) * H_w
+    rem_w = W - (nW_w - 1) * W_w
+
+    groups: dict[tuple[int, int], list[int]] = {}
+    for m in range(M):
+        ih, iw = divmod((start + m) % n_per_b, nW_w)
+        vh = rem_h if ih == nH_w - 1 else H_w
+        vw = rem_w if iw == nW_w - 1 else W_w
+        groups.setdefault((vh, vw), []).append(m)
+
+    if len(groups) == 1 and (H_w, W_w) in groups:
+        return F.scaled_dot_product_attention(
+            q, k, v, dropout_p=0.0, is_causal=False)
+
+    out = q.new_zeros(q.shape)
+    for (vh, vw), idx_list in groups.items():
+        contiguous = idx_list[-1] - idx_list[0] + 1 == len(idx_list)
+        if contiguous:
+            sel = slice(idx_list[0], idx_list[-1] + 1)
+            qg, kg, vg = q[sel], k[sel], v[sel]
+        else:
+            idx = torch.tensor(idx_list, device=q.device, dtype=torch.long)
+            qg = q.index_select(0, idx)
+            kg = k.index_select(0, idx)
+            vg = v.index_select(0, idx)
+
+        if vh == H_w and vw == W_w:
+            res = F.scaled_dot_product_attention(
+                qg, kg, vg, dropout_p=0.0, is_causal=False)
+        else:
+            g = qg.shape[0]
+            seq = T_w * vh * vw
+            qg, kg, vg = (
+                t.view(g, heads, T_w, H_w, W_w, D)[:, :, :, :vh, :vw, :].reshape(
+                    g, heads, seq, D)
+                for t in (qg, kg, vg)
+            )
+            ag = F.scaled_dot_product_attention(
+                qg, kg, vg, dropout_p=0.0, is_causal=False)
+            buf = q.new_zeros(g, heads, T_w, H_w, W_w, D)
+            buf[:, :, :, :vh, :vw, :] = ag.view(g, heads, T_w, vh, vw, D)
+            res = buf.reshape(g, heads, -1, D)
+
+        if contiguous:
+            out[sel] = res
+        else:
+            out.index_copy_(0, idx, res)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Attention cores
 # ---------------------------------------------------------------------------
@@ -1547,18 +1634,6 @@ class SwinAttention3D(nn.Module):
                     sliced.append((token_tuple, wins))
             return (end - start, full, tuple(sliced))
 
-        pad_attn_mask = None
-        if has_pad and region_groups is None and region_ids is None:
-            # Spatial validity (per window) tiled across T (T never padded).
-            real = torch.zeros(Hp, Wp, dtype=torch.bool, device=x.device)
-            real[:H, :W] = True
-            real = real.view(nH_w, H_w, nW_w, W_w).permute(0, 2, 1, 3).contiguous()
-            per_win_hw = real.view(nH_w * nW_w, H_w * W_w)
-            per_win_mask = per_win_hw.unsqueeze(1).expand(-1, T_w, -1)
-            per_win_mask = per_win_mask.reshape(nH_w * nW_w, N)
-            pad_attn_mask = per_win_mask.unsqueeze(0).expand(
-                B, -1, -1).reshape(nW_total, 1, 1, N)
-
         # Local positions per window: t=0..T-1 (full), h=0..H_w-1, w=0..W_w-1.
         # Temporal inter-window info isn't needed since T_w=T (no temporal
         # partitioning). Spatial inter-window info is handled by the
@@ -1592,10 +1667,9 @@ class SwinAttention3D(nn.Module):
                 attn = _sdpa_with_region_groups(q, k, v, *groups)
             elif region_ids is not None:
                 attn = _sdpa_with_region_ids(q, k, v, region_ids[start:end])
-            elif pad_attn_mask is not None:
-                attn = F.scaled_dot_product_attention(
-                    q, k, v, attn_mask=pad_attn_mask[start:end],
-                    dropout_p=0.0, is_causal=False)
+            elif has_pad:
+                attn = _sdpa_padded_windows(
+                    q, k, v, T_w=T_w, H=H, W=W, H_w=H_w, W_w=W_w, start=start)
             else:
                 attn = F.scaled_dot_product_attention(
                     q, k, v, dropout_p=0.0, is_causal=False)
@@ -1688,10 +1762,9 @@ class SwinAttention3D(nn.Module):
                 attn = _sdpa_with_region_groups(q, k, v, *groups)
             elif region_ids is not None:
                 attn = _sdpa_with_region_ids(q, k, v, region_ids[start:end])
-            elif pad_attn_mask is not None:
-                attn = F.scaled_dot_product_attention(
-                    q, k, v, attn_mask=pad_attn_mask[start:end],
-                    dropout_p=0.0, is_causal=False)
+            elif has_pad:
+                attn = _sdpa_padded_windows(
+                    q, k, v, T_w=T_w, H=H, W=W, H_w=H_w, W_w=W_w, start=start)
             else:
                 attn = F.scaled_dot_product_attention(
                     q, k, v, dropout_p=0.0, is_causal=False)
@@ -2172,40 +2245,45 @@ class CSwinAttention3D(nn.Module):
             cos_w, sin_w = self.rope.get_cos_sin(
                 T, 1, W, device=x.device, t_stride=t_stride)
 
+            w_all = self.qkv.qkv.weight.view(3, self.num_heads, D, C)
+            b_all = (
+                self.qkv.qkv.bias.view(3, self.num_heads, D)
+                if self.qkv.qkv.bias is not None else None
+            )
+
+            def _run_axis_strips(x_strips, head_slice, n_heads, cos, sin):
+                w_sub = w_all[:, head_slice].reshape(3 * n_heads * D, C)
+                b_sub = (
+                    b_all[:, head_slice].reshape(3 * n_heads * D)
+                    if b_all is not None else None
+                )
+                total, seq_len, _ = x_strips.shape
+                out = x.new_empty((total, n_heads, seq_len, D))
+                for start in range(0, total, strip_batch):
+                    end = min(start + strip_batch, total)
+                    from .mps_linear import linear
+                    qkv = linear(x_strips[start:end], w_sub, b_sub)
+                    qkv = (qkv.reshape(end - start, seq_len, 3, n_heads, D)
+                              .permute(2, 0, 3, 1, 4)
+                              .contiguous())
+                    q, k, v = qkv.unbind(dim=0)
+                    if self.qk_norm:
+                        q = self.q_norm(q)
+                        k = self.k_norm(k)
+                    q = apply_rotary(q, cos, sin)
+                    k = apply_rotary(k, cos, sin)
+                    out[start:end] = F.scaled_dot_product_attention(
+                        q, k, v, dropout_p=0.0, is_causal=False)
+                return out
+
             x_h = x.permute(0, 3, 1, 2, 4).reshape(B * W, T * H, C)
-            out_h = x.new_empty((B * W, h_heads, T * H, D))
-            for start in range(0, B * W, strip_batch):
-                end = min(start + strip_batch, B * W)
-                q, k, v = self.qkv(x_h[start:end])
-                q = q[:, :h_heads]
-                k = k[:, :h_heads]
-                v = v[:, :h_heads]
-                if self.qk_norm:
-                    q = self.q_norm(q)
-                    k = self.k_norm(k)
-                q = apply_rotary(q, cos_h, sin_h)
-                k = apply_rotary(k, cos_h, sin_h)
-                out_h[start:end] = F.scaled_dot_product_attention(
-                    q, k, v, dropout_p=0.0, is_causal=False)
+            out_h = _run_axis_strips(x_h, slice(None, h_heads), h_heads, cos_h, sin_h)
             attn_h = (out_h.reshape(B, W, h_heads, T, H, D)
                            .permute(0, 3, 4, 1, 2, 5)
                            .contiguous())
 
             x_w = x.permute(0, 2, 1, 3, 4).reshape(B * H, T * W, C)
-            out_w = x.new_empty((B * H, w_heads, T * W, D))
-            for start in range(0, B * H, strip_batch):
-                end = min(start + strip_batch, B * H)
-                q, k, v = self.qkv(x_w[start:end])
-                q = q[:, h_heads:]
-                k = k[:, h_heads:]
-                v = v[:, h_heads:]
-                if self.qk_norm:
-                    q = self.q_norm(q)
-                    k = self.k_norm(k)
-                q = apply_rotary(q, cos_w, sin_w)
-                k = apply_rotary(k, cos_w, sin_w)
-                out_w[start:end] = F.scaled_dot_product_attention(
-                    q, k, v, dropout_p=0.0, is_causal=False)
+            out_w = _run_axis_strips(x_w, slice(h_heads, None), w_heads, cos_w, sin_w)
             attn_w = (out_w.reshape(B, H, w_heads, T, W, D)
                            .permute(0, 3, 1, 4, 2, 5)
                            .contiguous())
@@ -2331,7 +2409,8 @@ class FullAttention3D(nn.Module):
                                          t_stride=t_stride)
         q = apply_rotary(q, cos, sin)
         k = apply_rotary(k, cos, sin)
-        if query_chunk > 0 and not self.training and N > query_chunk:
+        if (query_chunk > 0 and not self.training and N > query_chunk
+                and not _has_fused_sdpa(q, k, v)):
             attn = q.new_empty((B, self.num_heads, N, self.head_dim))
             for start in range(0, N, query_chunk):
                 end = min(start + query_chunk, N)
@@ -2573,7 +2652,8 @@ class FullSpatialAttention2D(nn.Module):
         if query_chunk > 0 and not self.training and N > query_chunk and x.device.type == 'mps':
             from .mps_attention import prepare
             native_attention = prepare(q, k, v)
-        if query_chunk > 0 and not self.training and N > query_chunk:
+        if (query_chunk > 0 and not self.training and N > query_chunk
+                and not _has_fused_sdpa(q, k, v)):
             attn = q.new_empty((BT, self.num_heads, N, self.head_dim))
             for start in range(0, N, query_chunk):
                 end = min(start + query_chunk, N)
