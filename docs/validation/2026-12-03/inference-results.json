@@ -1,0 +1,326 @@
+{
+  "baseline": "e0fbe569251bc96e96482be523c0f1cce756e078",
+  "runtime_code": "bc5ef9c (includes subsequent EXR shutdown fix)",
+  "model_sha256": "c43596de98cc8866d577c8a9f9ea239acdf3f7a130ff24e25db4375a50590436",
+  "configuration": {
+    "source": "6K ProRes camera footage; 24-frame excerpt downscaled to 1920x1080",
+    "frames": 24,
+    "hann_chunk": 8,
+    "hann_stride": 4,
+    "shape_quantum": 128,
+    "stage2_batch": 1,
+    "outputs": [
+      "alpha",
+      "fg"
+    ],
+    "output_format": "float EXR",
+    "weights": "real published runtime checkpoint",
+    "timing": "wall time excluding model load; forward follows a warmup render; shared workstations, one paired run"
+  },
+  "linux": {
+    "1080-before-results": {
+      "device": "cuda",
+      "torch": "2.9.1+cu128",
+      "source_sha256": "dcbb633840339416ccd4bdf4341332d439de1dc1a4b50b0b2c6b72ee80e51b77",
+      "load_seconds": 7.237038491293788,
+      "runs": [
+        {
+          "name": "forward-warmup",
+          "seconds": 15.628086476586759,
+          "fps": 1.535696646928313,
+          "peak_allocated_mb": 4576.61474609375
+        },
+        {
+          "name": "forward",
+          "seconds": 15.304250438697636,
+          "fps": 1.5681917971830024,
+          "peak_allocated_mb": 4576.61474609375
+        },
+        {
+          "name": "reference",
+          "seconds": 18.957582654431462,
+          "fps": 1.2659841941604215,
+          "peak_allocated_mb": 4576.61474609375
+        },
+        {
+          "name": "low-memory",
+          "seconds": 21.127890342846513,
+          "fps": 1.135939254253368,
+          "peak_allocated_mb": 2791.53076171875
+        }
+      ]
+    },
+    "1080-after-results": {
+      "device": "cuda",
+      "torch": "2.9.1+cu128",
+      "source_sha256": "dcbb633840339416ccd4bdf4341332d439de1dc1a4b50b0b2c6b72ee80e51b77",
+      "load_seconds": 7.404032493941486,
+      "runs": [
+        {
+          "name": "forward-warmup",
+          "seconds": 16.202748310752213,
+          "fps": 1.4812301925392186,
+          "peak_allocated_mb": 4570.423828125
+        },
+        {
+          "name": "forward",
+          "seconds": 14.925708633847535,
+          "fps": 1.6079638554362765,
+          "peak_allocated_mb": 4570.423828125
+        },
+        {
+          "name": "reference",
+          "seconds": 18.989132441580296,
+          "fps": 1.2638808051834671,
+          "peak_allocated_mb": 4570.423828125
+        },
+        {
+          "name": "low-memory",
+          "seconds": 20.71700501255691,
+          "fps": 1.1584686099874577,
+          "peak_allocated_mb": 2841.611328125
+        }
+      ]
+    },
+    "1080-after-comparison": {
+      "forward": {
+        "alpha": {
+          "max_abs": 0.0546875,
+          "mean_abs": 9.988851998568563e-05,
+          "frames": 24
+        },
+        "fg": {
+          "max_abs": 0.037414565682411194,
+          "mean_abs": 0.0003017744401518373,
+          "frames": 24
+        }
+      },
+      "reference": {
+        "alpha": {
+          "max_abs": 0.0078125,
+          "mean_abs": 0.0005166669931921939,
+          "frames": 24
+        },
+        "fg": {
+          "max_abs": 0.012398675084114075,
+          "mean_abs": 0.0011392659545762386,
+          "frames": 24
+        }
+      },
+      "low-memory": {
+        "alpha": {
+          "max_abs": 0.00390625,
+          "mean_abs": 0.0005146975576141734,
+          "frames": 24
+        },
+        "fg": {
+          "max_abs": 0.01693934202194214,
+          "mean_abs": 0.0011384518548784924,
+          "frames": 24
+        }
+      }
+    },
+    "hint-before-results": {
+      "device": "cuda",
+      "torch": "2.9.1+cu128",
+      "source_sha256": "9b3ea0ca1f302ed21d06d08031937813f790e000f8239b6b5848e7eb7456e12a",
+      "load_seconds": 7.442456672899425,
+      "runs": [
+        {
+          "name": "reference",
+          "seconds": 2.314746252261102,
+          "fps": 5.184153549564277,
+          "peak_allocated_mb": 2589.6962890625
+        }
+      ]
+    },
+    "hint-after-results": {
+      "device": "cuda",
+      "torch": "2.9.1+cu128",
+      "source_sha256": "9b3ea0ca1f302ed21d06d08031937813f790e000f8239b6b5848e7eb7456e12a",
+      "load_seconds": 7.439388137310743,
+      "runs": [
+        {
+          "name": "reference",
+          "seconds": 2.3344131959602237,
+          "fps": 5.140478138474535,
+          "peak_allocated_mb": 2517.38916015625
+        }
+      ]
+    },
+    "hint-after-comparison": {
+      "alpha": {
+        "max_abs": 0.072265625,
+        "mean_abs": 0.0001681601118158411,
+        "frames": 12
+      },
+      "fg": {
+        "max_abs": 0.030545487999916077,
+        "mean_abs": 0.00033733843469325406,
+        "frames": 12
+      }
+    }
+  },
+  "mac": {
+    "1080-before-results": {
+      "device": "mps",
+      "torch": "2.9.1",
+      "source_sha256": "dcbb633840339416ccd4bdf4341332d439de1dc1a4b50b0b2c6b72ee80e51b77",
+      "load_seconds": 4.960090040927753,
+      "runs": [
+        {
+          "name": "forward-warmup",
+          "seconds": 141.1390104580205,
+          "fps": 0.17004512021244764
+        },
+        {
+          "name": "forward",
+          "seconds": 165.44612887501717,
+          "fps": 0.14506232429366964
+        },
+        {
+          "name": "reference",
+          "seconds": 157.93661087495275,
+          "fps": 0.15195969995204053
+        },
+        {
+          "name": "low-memory",
+          "seconds": 127.79834224993829,
+          "fps": 0.1877958632128625
+        }
+      ]
+    },
+    "1080-after-results": {
+      "device": "mps",
+      "torch": "2.9.1",
+      "source_sha256": "dcbb633840339416ccd4bdf4341332d439de1dc1a4b50b0b2c6b72ee80e51b77",
+      "load_seconds": 6.31018587492872,
+      "runs": [
+        {
+          "name": "forward-warmup",
+          "seconds": 157.09395891602617,
+          "fps": 0.1527748117470837
+        },
+        {
+          "name": "forward",
+          "seconds": 163.90843558404595,
+          "fps": 0.14642321436649747
+        },
+        {
+          "name": "reference",
+          "seconds": 151.7822874590056,
+          "fps": 0.15812121692053221
+        },
+        {
+          "name": "low-memory",
+          "seconds": 76.04672987503,
+          "fps": 0.31559542454277734
+        }
+      ]
+    },
+    "1080-after-comparison": {
+      "forward": {
+        "alpha": {
+          "max_abs": 0.05078125,
+          "mean_abs": 0.00011492132159417549,
+          "frames": 24
+        },
+        "fg": {
+          "max_abs": 0.04451901465654373,
+          "mean_abs": 0.00030555953950057795,
+          "frames": 24
+        }
+      },
+      "reference": {
+        "alpha": {
+          "max_abs": 0.00390625,
+          "mean_abs": 0.0005259188114370338,
+          "frames": 24
+        },
+        "fg": {
+          "max_abs": 0.01693934202194214,
+          "mean_abs": 0.0011495373703651795,
+          "frames": 24
+        }
+      },
+      "low-memory": {
+        "alpha": {
+          "max_abs": 0.0078125,
+          "mean_abs": 0.0005257939311211983,
+          "frames": 24
+        },
+        "fg": {
+          "max_abs": 0.01693934202194214,
+          "mean_abs": 0.0011496852422120314,
+          "frames": 24
+        }
+      }
+    },
+    "hint-before-results": {
+      "device": "mps",
+      "torch": "2.9.1",
+      "source_sha256": "9b3ea0ca1f302ed21d06d08031937813f790e000f8239b6b5848e7eb7456e12a",
+      "load_seconds": 7.882876833085902,
+      "runs": [
+        {
+          "name": "reference",
+          "seconds": 4.929019208997488,
+          "fps": 2.4345614190537264
+        }
+      ]
+    },
+    "hint-after-results": {
+      "device": "mps",
+      "torch": "2.9.1",
+      "source_sha256": "9b3ea0ca1f302ed21d06d08031937813f790e000f8239b6b5848e7eb7456e12a",
+      "load_seconds": 5.232767999987118,
+      "runs": [
+        {
+          "name": "reference",
+          "seconds": 4.829424540977925,
+          "fps": 2.484768091556118
+        }
+      ]
+    },
+    "hint-after-comparison": {
+      "alpha": {
+        "max_abs": 0.064453125,
+        "mean_abs": 0.00017761283450656466,
+        "frames": 12
+      },
+      "fg": {
+        "max_abs": 0.01993495225906372,
+        "mean_abs": 0.0003411299008646129,
+        "frames": 12
+      }
+    }
+  },
+  "tests": {
+    "linux": {
+      "passed": 591,
+      "skipped": 47
+    },
+    "mac": {
+      "passed": 622,
+      "skipped": 16
+    },
+    "windows": {
+      "passed": 91,
+      "skipped": 18,
+      "scope": "selected numerical, hint frame, EXR writer, queue and camera tests on relocated standalone package",
+      "run_url": "https://github.com/dimmmmmmmer/CorridorKey2.0/actions/runs/47171694742",
+      "gpu_inference": false
+    },
+    "linux_ci": {
+      "passed": 580,
+      "skipped": 58,
+      "device": "cpu"
+    },
+    "macos26_ci": {
+      "passed": 622,
+      "skipped": 16,
+      "device": "mps",
+      "relocated_bundle": true
+    }
+  }
+}
