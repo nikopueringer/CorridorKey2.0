@@ -87,7 +87,7 @@ def test_cpu_never_skips_query_bound():
 def test_alpha_head_keeps_bias_and_matches_full_channels(device,overlap):
     from corridorkey.stage1 import Stage1
     torch.manual_seed(23)
-    dep=blocks.Depatchify(16,4,4,overlap_mult=overlap).eval().to(device)
+    dep=blocks.Depatchify(16,4,4,overlap_mult=overlap,zero_init_all=False).eval().to(device)
     preserve_mps_linear_bias(dep)
     x=torch.randn(3,16,3,5,device=device)
     with torch.inference_mode():

@@ -18,8 +18,8 @@ $Managed = (& uv python find --managed-python 3.12).Trim()
 $PythonDir = Split-Path $Managed -Parent
 Copy-Item $PythonDir (Join-Path $Bundle 'Python') -Recurse
 $Python = Join-Path $Bundle 'Python/python.exe'
-uv pip install --python $Python --system 'torch==2.9.1' 'torchvision==0.24.1' --index-url https://download.pytorch.org/whl/cu128
-uv pip install --python $Python --system -r "$Source/requirements.txt" -r "$Source/requirements-gui.txt"
+uv pip install --python $Python --system --break-system-packages 'torch==2.9.1' 'torchvision==0.24.1' --index-url https://download.pytorch.org/whl/cu128
+uv pip install --python $Python --system --break-system-packages -r "$Source/requirements.txt" -r "$Source/requirements-gui.txt"
 & $Python "$Source/scripts/build_opendrt.py"
 New-Item -ItemType Directory -Force "$Bundle/packaging/windows" | Out-Null
 Copy-Item "$Source/packaging/windows/launch.py" "$Bundle/packaging/windows/launch.py"
