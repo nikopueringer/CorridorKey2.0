@@ -142,7 +142,10 @@ def read_image_rgb(path: str | os.PathLike):
 
 
 def read_hint_image(path: str | os.PathLike) -> np.ndarray:
-    img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    img = cv2.imdecode(
+        np.frombuffer(Path(path).read_bytes(), dtype=np.uint8),
+        cv2.IMREAD_UNCHANGED,
+    )
     if img is None:
         raise FileNotFoundError(path)
     if img.dtype == np.uint8:
@@ -624,16 +627,16 @@ class ThreadedVideoWriter:
     def _start(self):
         require_ffmpeg(self.cfg.ffmpeg_bin)
         w, h = self.size
-        
+
         in_pix_fmt = "bgra64le" if self.channels == 4 else "bgr48le"
-        
+
         cmd = [
             self.cfg.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
             "-nostats", "-f", "rawvideo", "-pix_fmt", in_pix_fmt,
             "-s:v", f"{w}x{h}", "-r", f"{self.fps:.8f}", "-i", "pipe:0",
             "-an"
         ]
-        
+
         if self.channels == 4:
             cmd.extend([
                 "-c:v", "prores_ks",
@@ -650,7 +653,7 @@ class ThreadedVideoWriter:
                 cmd.extend(["-b:v", self.cfg.bitrate])
             else:
                 cmd.extend(["-crf", str(int(self.cfg.crf))])
-                
+
         trc = self.color_trc if self.color_trc is not None else "iec61966-2-1"
         cmd.extend([
             "-threads", str(max(1, self.cfg.threads)),
@@ -658,7 +661,7 @@ class ThreadedVideoWriter:
             "-color_trc", trc, "-movflags", "+write_colr",
             self.path
         ])
-        
+
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
         self.thread.start()
 
