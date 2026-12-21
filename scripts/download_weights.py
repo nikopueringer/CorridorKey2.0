@@ -9,6 +9,9 @@ at pinned revisions, under their own licenses (see THIRD_PARTY_NOTICES.md):
 - MoGe-2 ViT-B      (Microsoft, MIT)
 - RVM small         (Google DeepMind, CC-BY 4.0)
 
+corridorkey_respill: the fork's own models come from one Hugging Face repository
+each (davvoj/CorridorKeyDespill-<id>), checked against the sha256 in models.json.
+
 Files land in `weights/` and `vfms/` under the package root, which is where
 the runtime looks for them. Re-running skips anything already present.
 """
@@ -19,6 +22,7 @@ import argparse
 import base64
 import hashlib
 import shutil
+import sys
 import urllib.request
 from pathlib import Path
 
@@ -37,6 +41,10 @@ RVM_FILE = "pretrain_rvm_small16_256_204031069.npz"
 RVM_URL = f"https://storage.googleapis.com/representations4d/checkpoints/{RVM_FILE}"
 RVM_MD5_B64 = "ZJb6kj8+tasiJbVeplXu7Q=="
 
+# corridorkey_respill: one repository per model of models.json, holding its weights file under the same name. The
+# sha256 in models.json pins each file's bytes, so a changed or damaged download is refused.
+FORK_REPO = "davvoj/CorridorKeyDespill-{id}"
+
 
 def _md5_b64(path: Path) -> str:
     digest = hashlib.md5()
@@ -50,6 +58,46 @@ def download_corridorkey(root: Path, repo: str, revision: str | None) -> None:
     for name in CORRIDORKEY_FILES:
         print(f"[corridorkey] {name}")
         hf_hub_download(repo, name, revision=revision, local_dir=root / "weights")
+
+
+def download_fork_models(root: Path, ids: list[str] | None) -> list[str]:
+    """corridorkey_respill: the fork's models (all of models.json's, or `ids`), each checked against models.json.
+    A model that cannot be fetched (no access, no such repository, a download that fails the check) is reported in
+    the returned list, one line per model, and the others are fetched regardless."""
+    sys.path.insert(0, str(root))
+    from corridorkey_respill import registry as R
+    from corridorkey_respill.weights import WeightsError
+
+    entries = [e for e in R.load_registry(root / "models.json") if e.kind == "respill"]
+    unknown = sorted(set(ids or []) - {e.id for e in entries})
+    if unknown:
+        raise SystemExit(f"unknown model id(s) {', '.join(unknown)}; models.json has "
+                         f"{', '.join(e.id for e in entries)}")
+    failed = []
+    for e in entries:
+        if ids and e.id not in ids:
+            continue
+        present = e.file.exists()
+        try:
+            R.verify(e)
+            print(f"[fork] {e.id}: {e.file.name} already present")
+            continue
+        except WeightsError as err:
+            if present:  # damaged, or another file under this name: replaced by the published one
+                print(f"[fork] {e.id}: {e.file.name} does not match models.json, fetching it again ({err})")
+        repo = FORK_REPO.format(id=e.id)
+        print(f"[fork] {e.id}: {repo}")
+        try:
+            hf_hub_download(repo, e.file.name, local_dir=e.file.parent, force_download=present)
+        except Exception as err:  # no access (private repository, no token), no such repository, network
+            failed.append(f"{e.id}: could not fetch {e.file.name} from {repo}: {str(err).splitlines()[0]}")
+            continue
+        try:
+            R.verify(e)
+        except WeightsError as err:
+            e.file.unlink(missing_ok=True)
+            failed.append(f"{e.id}: the downloaded file does not match models.json, so it was deleted: {err}")
+    return failed
 
 
 def download_cradio(root: Path) -> None:
@@ -90,14 +138,22 @@ def main():
     ap.add_argument("--corridorkey_revision", default=None)
     ap.add_argument("--skip_corridorkey", action="store_true",
                     help="Only fetch the third-party foundation models.")
+    # corridorkey_respill
+    ap.add_argument("--fork_models", nargs="+", metavar="ID",
+                    help="Only these of the fork's models (ids from models.json). Default: all of them.")
+    ap.add_argument("--skip_fork", action="store_true", help="Do not fetch the fork's models.")
     args = ap.parse_args()
 
     root = Path(args.package_root).resolve()
     if not args.skip_corridorkey:
         download_corridorkey(root, args.corridorkey_repo, args.corridorkey_revision)
+    failed = [] if args.skip_fork else download_fork_models(root, args.fork_models)
     download_cradio(root)
     download_moge(root)
     download_rvm(root)
+    if failed:  # corridorkey_respill
+        print("These models were not fetched:\n" + "\n".join(f"  {f}" for f in failed))
+        sys.exit(1)
     print(f"All assets are in place under {root}")
 
 

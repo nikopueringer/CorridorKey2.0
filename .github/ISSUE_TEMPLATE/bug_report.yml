@@ -1,0 +1,98 @@
+name: Bug report
+description: Something went wrong running this fork, its models or respill.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. This is the Despill & Respill fork: Corridor Digital does not maintain it, so please
+        report problems with it here rather than upstream.
+
+        **Issues are public, and so is anything attached to them:** anyone with the link can download an attached
+        file without logging in. Only attach footage you are free to share. If you can't share the footage
+        publicly, say so in the issue and we'll find another way.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What went wrong
+      description: |
+        What you expected and what you got. Name the output (alpha, fg, cutout, a respill colour) and the frames
+        where it shows. Screenshots of the input and the output at that frame help most: drag them into this box.
+        Does it also happen with `--model stock`?
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      description: |
+        The full command you ran. If you used the drag-and-drop launcher or `run_interactive.py`, say so and list
+        the answers you gave it.
+      placeholder: python infer.py --input shot.mp4 --output_dir out --respill auto black
+      render: shell
+
+  - type: textarea
+    id: output
+    attributes:
+      label: Console output
+      description: Everything the run printed, including the `Model:` line and the full error message, if any.
+      render: text
+
+  - type: dropdown
+    id: model
+    attributes:
+      label: Model
+      description: The `Model:` line in the console output says which one ran.
+      options:
+        - ck2-2048
+        - ck2-1024
+        - gf-2048
+        - gf-1024
+        - stock
+        - My own weights file (--weights)
+        - Not sure
+
+  - type: upload
+    id: footage
+    attributes:
+      label: Input footage
+      description: |
+        Optional, but the fastest way to get a problem fixed. A short piece is enough: a couple of seconds as
+        MP4 / MOV, or one to three frames as PNG or JPG. EXR and TIFF frames must be zipped first. If you used
+        `--hint video`, include the hint too. GitHub takes up to 10 MB for an image or video and 25 MB for a zip;
+        for anything larger, use the link field below.
+
+        To cut a few seconds without re-encoding (keeps the original codec and bit depth):
+        `ffmpeg -ss 5 -i shot.mov -t 2 -c copy short.mov`
+
+  - type: input
+    id: footage-link
+    attributes:
+      label: Link to the footage
+      description: For footage too large to attach (Google Drive, Dropbox, WeTransfer, ...).
+      placeholder: https://
+
+  - type: input
+    id: footage-details
+    attributes:
+      label: Footage details
+      description: Resolution, frame rate, format and bit depth. For EXR frames, say whether you passed `--frame_dir_linear`.
+      placeholder: 3840x2160, 24 fps, ProRes 422 HQ 10-bit
+
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: GPU and its memory, operating system, torch version.
+      placeholder: RTX 4090 24 GB, Windows 11, torch 2.9.1
+
+  - type: checkboxes
+    id: sharing
+    attributes:
+      label: Sharing
+      options:
+        - label: I'm free to share publicly any footage I attached or linked, or I attached and linked none.
+          required: true

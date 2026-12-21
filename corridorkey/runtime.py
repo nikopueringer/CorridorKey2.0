@@ -12,11 +12,11 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from corridorkey_respill.progress import FrameCount, phase  # corridorkey_respill: plain progress messages
+
 from . import color_utils as cu
 from .model import CorridorKeyV3
 from .video_io import (
-    ExrSequenceWriter,
-    ThreadedVideoWriter,
     WriterConfig,
     apply_linear_adjust,
     frame_paths,
@@ -101,6 +101,8 @@ class InferenceConfig:
     hann_stride: int = 40
     carry_hint: bool = True
     hint_quality: float = 0.95
+    # corridorkey_respill: trust for the first-frame matte when a hint video is also given (None = hint_quality)
+    first_frame_hint_quality: float | None = None
     carry_hint_quality: float = 0.95
     shape_quantum: int = 128
     model_scale: float = 1.0
@@ -115,6 +117,7 @@ class InferenceConfig:
     low_vram_enc_frame_chunk: int = 1
     low_vram_swin_window_batch: int = 16
     low_vram_full_attn_query_chunk_tokens: int = 2048
+    low_vram_refiner_stripe_pixels: int = 262144   # corridorkey_respill: the full-resolution refiner in stripes
     stage2_batch: int = 1
     outputs: set[str] = field(default_factory=lambda: {"alpha", "fg"})
     temp_dir: Path = Path(tempfile.gettempdir()) / "corridorkey_v2"
@@ -127,6 +130,19 @@ class InferenceConfig:
     despill_strength: float = 0.5
     output_format: str = "video"
     exr_dtype: str = "half"
+    # corridorkey_respill additions (defaults = upstream's behaviour)
+    fit: str = "native"                 # native | square (resize to fit_size x fit_size in linear light)
+    fit_size: int | None = None
+    respill: list = field(default_factory=list)   # corridorkey_respill.light.Respill; empty = A only (upstream)
+    save_parts: bool = False            # N / G (+ alpha) as scene-linear EXR, for recolor.py
+    hint_key: object = None             # corridorkey_respill.hints.KeyHint for --hint key
+    hint_edit: object = None            # corridorkey_respill.hints.MatteEdit for the user's matte
+    stage2_extra_gb_per_mp: float = 0.0  # extra stage-2 memory (the full-resolution refiner), for auto VRAM
+    settings_extra: dict = field(default_factory=dict)
+    # corridorkey_respill: cuDNN's deterministic algorithms, so a run repeats exactly. Upstream leaves cuDNN's default:
+    # its transposed convolutions (the depatchify heads) then vary slightly from run to run, and stage 1's aux matte is
+    # carried into the next window as its hint, so every window after the first differs between runs.
+    deterministic: bool = True
 
 
 # Peak GPU memory in GiB by megapixels of model input, measured at each Hann
@@ -169,12 +185,14 @@ def estimate_peak_vram_gb(megapixels: float, frames: int, low_vram: bool) -> flo
     return _interp(frames, zip(chunks, per_chunk))
 
 
-def select_vram_profile(shape_hw, num_frames: int, budget_gb: float):
+def select_vram_profile(shape_hw, num_frames: int, budget_gb: float, normal_extra_gb: float = 0.0):
     """Largest Hann window that fits `budget_gb`, as (chunk, stride, low_vram, estimate).
 
     Bigger windows give better temporal consistency, and low-VRAM mode is
     exact, so a larger low-VRAM window is preferred over a smaller normal one.
     Falls back to a single-frame window when nothing is estimated to fit.
+    corridorkey_respill: `normal_extra_gb` is stage-2 memory held alongside stage 1's window in normal mode only (the
+    full-resolution refiner); in low-VRAM mode stage 2 runs in its own phase and the refiner in stripes.
     """
     megapixels = shape_hw[0] * shape_hw[1] / 1e6
     for chunk in reversed(_VRAM_PEAK_GB[True][0]):
@@ -182,8 +200,9 @@ def select_vram_profile(shape_hw, num_frames: int, budget_gb: float):
             if chunk not in _VRAM_PEAK_GB[low_vram][0]:
                 continue
             estimate = estimate_peak_vram_gb(megapixels, min(chunk, num_frames), low_vram)
-            if estimate * _VRAM_MARGIN_SCALE + _VRAM_MARGIN_GB <= budget_gb:
-                return chunk, max(1, chunk // 2), low_vram, estimate
+            extra = 0.0 if low_vram else normal_extra_gb
+            if estimate * _VRAM_MARGIN_SCALE + _VRAM_MARGIN_GB + extra <= budget_gb:
+                return chunk, max(1, chunk // 2), low_vram, estimate + extra
     return 1, 1, True, estimate
 
 
@@ -191,7 +210,9 @@ def apply_auto_vram(cfg: InferenceConfig, shape_hw, num_frames: int) -> None:
     free_bytes, _ = torch.cuda.mem_get_info()
     # Memory this process already holds (the loaded model) is part of the budget.
     budget_gb = (free_bytes + torch.cuda.memory_reserved()) / 2**30
-    chunk, stride, low_vram, estimate = select_vram_profile(shape_hw, num_frames, budget_gb)
+    # corridorkey_respill: the full-resolution refiner's per-frame memory is not in the table (normal mode only)
+    extra_gb = float(cfg.stage2_extra_gb_per_mp) * shape_hw[0] * shape_hw[1] / 1e6
+    chunk, stride, low_vram, estimate = select_vram_profile(shape_hw, num_frames, budget_gb, extra_gb)
     cfg.hann_chunk, cfg.hann_stride, cfg.low_vram = chunk, stride, low_vram
     print(f"  Auto VRAM: {budget_gb:.1f} GB available at {shape_hw[1]}x{shape_hw[0]} -> "
           f"hann_chunk={chunk}, hann_stride={stride}, low_vram={low_vram} "
@@ -232,12 +253,18 @@ def load_runtime_checkpoint(path: Path) -> dict:
             "metadata": json.loads(header.get("metadata", "{}")),
             "state_dict": load_file(str(path), device="cpu"),
         }
-    return torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    # corridorkey_respill: pickled checkpoints are never opened
+    raise RuntimeError(
+        f"{path}: only .safetensors weights are loaded (pickled .pt files are not opened)")
 
 
 def load_model(paths: RuntimePaths, device: str = "cuda") -> CorridorKeyV3:
     paths.validate()
     prepare_runtime_environment(paths)
+    from corridorkey_respill import weights as respill_weights
+    if respill_weights.describe(paths.weights)["kind"] == "respill":  # corridorkey_respill: the fork's models
+        from corridorkey_respill.ck2 import load_respill_ck2
+        return load_respill_ck2(paths, device)
     ckpt = load_runtime_checkpoint(paths.weights)
     if ckpt.get("format") != "corridorkey_v2_runtime_checkpoint":
         raise RuntimeError(f"{paths.weights} is not a CorridorKey v2 runtime checkpoint")
@@ -250,7 +277,7 @@ def load_model(paths: RuntimePaths, device: str = "cuda") -> CorridorKeyV3:
     cfg["device"] = device
     cfg["stage1_recurrent_64_sites"] = ()
 
-    print(f"Loading CorridorKey v2 runtime weights: {paths.weights}")
+    print(f"  weights: {paths.weights}")  # corridorkey_respill: under infer.py's "Loading the model..."
     model = CorridorKeyV3(**cfg)
     missing, unexpected = model.load_state_dict(ckpt["state_dict"], strict=False)
     train_missing = [k for k in missing if not k.startswith("foundations.")]
@@ -267,6 +294,11 @@ def load_model(paths: RuntimePaths, device: str = "cuda") -> CorridorKeyV3:
 
 def configure_low_vram_inference(model, cfg: InferenceConfig):
     model.stage1.low_vram_enc_frame_chunk = max(0, int(cfg.low_vram_enc_frame_chunk))
+    # corridorkey_respill: the CK2 models' full-resolution refiner runs in stripes of rows (same result up to float
+    # rounding; its whole-frame activations would otherwise add ~5 GB at 2048 x 2048, ~10 GB at 4K)
+    heads = getattr(model.stage2, "respill_heads", None)
+    if heads is not None and heads.refiner is not None:
+        heads.refiner.tile = max(0, int(cfg.low_vram_refiner_stripe_pixels)) or None
     for module in model.modules():
         name = module.__class__.__name__
         if name in ("SwiGLU", "FusionLinSwiglu"):
@@ -311,6 +343,7 @@ def precompute_rvm_to_memmap(model, source, meta, rvm_path: Path,
     h_e, w_e = H_e // 16, W_e // 16
     print(f"    RVM continuous prepass: T={T_all}, chunk={chunk}, "
           f"input={W_e}x{H_e}, grid={w_e}x{h_e}")
+    count = FrameCount(T_all)  # corridorkey_respill
     out = np.memmap(rvm_path, dtype=np.float16, mode="w+",
                     shape=(T_all, D, h_e, w_e))
     mean = model.foundations.rvm_mean.view(1, 1, -1, 1, 1).float().cpu()
@@ -339,6 +372,7 @@ def precompute_rvm_to_memmap(model, source, meta, rvm_path: Path,
             feats_cpu = (feats.float().cpu() - mean) / std
             out[t0:t0 + Tc] = feats_cpu[0].numpy().astype(np.float16)
             del rgb, rgb_rvm, feats, feats_cpu, display
+            count(t0 + Tc)
     out.flush()
     del out
     torch.cuda.empty_cache()
@@ -368,6 +402,7 @@ def precompute_foundations_to_memmap(model, source, meta, prefix: Path,
         cradio_out = np.memmap(paths["cradio"], dtype=np.float32, mode="w+",
                                shape=paths["cradio_shape"])
     print(f"    frozen VFM prepass: T={T_all}, grid={w64}x{h64}, chunk={chunk}")
+    count = FrameCount(T_all)  # corridorkey_respill
     if reader_kind == "video":
         chunks = iter_video_frame_chunks(str(source), meta, chunk_size=chunk, need_model=False)
     else:
@@ -392,6 +427,7 @@ def precompute_foundations_to_memmap(model, source, meta, prefix: Path,
             if cradio_out is not None:
                 cradio_out[t0:t0 + Tc] = ff["cradio"].float().cpu().numpy()
             del rgb, rgb_radio, rgb_moge, ff, display
+            count(t0 + Tc)
     moge_out.flush()
     del moge_out
     if cradio_out is not None:
@@ -430,7 +466,8 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
                        foundation_paths,
                        carry_hint_from_aux: bool,
                        carry_hint_quality: float,
-                       on_baton_frames):
+                       on_baton_frames,
+                       hint_key=None, hint_edit=None, on_hint_frames=None):
     device = next(model.stage1.parameters()).device
     T_all = int(meta["num_frames"])
     H, W = meta["shape_hw"]
@@ -444,6 +481,7 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
                                shape=(T_all, d_16, h16, w16))
     live_acc = {}
     live_w = {}
+    phase(f"Keying {T_all} frames in {len(starts)} window{'' if len(starts) == 1 else 's'}...")  # corridorkey_respill
     print(f"    Hann stage1: chunk={chunk}, stride={stride}, "
           f"windows={len(starts)}, baton_grid={w16}x{h16}")
 
@@ -461,7 +499,8 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
                                    mode="r", shape=tuple(foundation_paths["cradio_shape"]))
 
     reader = reader_cls(str(source), meta)
-    hint_reader = make_hint_reader(full_hint_video_path, meta)
+    hint_reader = make_hint_reader(full_hint_video_path, meta, hint_edit)
+    hint_emitted = 0  # corridorkey_respill: frames whose explicit hint went to on_hint_frames
     carry_cache = {}
     stage2_frame_cache = {}
 
@@ -489,6 +528,19 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
                 hint_cpu[0] = hint_reader.window(t0, t1)
                 hint_quality_cpu.fill_(float(full_hint_quality))
                 hint_present.fill_(True)
+            elif hint_key is not None:  # corridorkey_respill: HSV key of the network's own input frames
+                hint_cpu[0] = hint_key.from_display(display_chunk)
+                hint_quality_cpu.fill_(float(full_hint_quality))
+                hint_present.fill_(True)
+            if on_hint_frames is not None:  # corridorkey_respill: the explicit hint (before any carry)
+                if hint_reader is not None or hint_key is not None:
+                    new = [(t, initial_hint.to(dtype=hint_cpu.dtype) if t == 0 and initial_hint is not None
+                            else hint_cpu[0, t - t0]) for t in range(max(t0, hint_emitted), t1)]  # (what frame 0 got)
+                    if new:
+                        on_hint_frames(new)
+                        hint_emitted = t1
+                elif initial_hint is not None and t0 == 0:
+                    on_hint_frames([(0, initial_hint.to(dtype=hint_cpu.dtype))])
             for j, t_abs in enumerate(range(t0, t1)):
                 if t_abs in carry_cache:
                     hint_cpu[0, j] = carry_cache[t_abs]
@@ -564,7 +616,7 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
             del rgb_c, hint_c, hint_quality_c, hint_cpu, hint_quality_cpu
             del model_chunk, display_chunk, review_chunk
             flush_before(next_start)
-            print(f"      window {i + 1}/{len(starts)} [{t0}:{t1}]", flush=True)
+            print(f"      window {i + 1}/{len(starts)} done (frames {t0 + 1}-{t1})", flush=True)  # corridorkey_respill
         torch.cuda.synchronize()
         flush_before(T_all + 1)
     finally:
@@ -587,9 +639,9 @@ def _crop_native_torch(x: torch.Tensor, meta: dict) -> torch.Tensor:
 def _resize_output_torch(x: torch.Tensor, meta: dict) -> torch.Tensor:
     if tuple(meta["model_native_hw"]) == tuple(meta["output_hw"]):
         return x
-    raise RuntimeError(
-        "optimized runtime render path requires native model_scale=1.0; "
-        "non-native scaling would need explicit Lanczos output rendering")
+    # corridorkey_respill: --fit square / --model_scale. Callers pass linear light or a matte.
+    from corridorkey_respill.encoding import resize_linear
+    return resize_linear(x, meta["output_hw"])
 
 
 def _linear_adjust_inverse_torch(linear: torch.Tensor, meta: dict) -> torch.Tensor:
@@ -705,14 +757,14 @@ def _render_predictions_torch(meta: dict, outputs: set[str],
     fg_model = logits[:, 1:4].float()
     pf_model = _crop_native_torch(fg_model, meta)
     pf_linear = _linear_adjust_inverse_torch(cu.asinh_to_linear(pf_model), meta)
-    pf_linear_pos = pf_linear.clamp(min=0.0)
-    pf = _resize_output_torch(cu.linear_to_srgb(pf_linear_pos), meta).clamp(0.0, 1.0)
+    pf_linear_pos = _resize_output_torch(pf_linear.clamp(min=0.0), meta).clamp(min=0.0)  # resized in linear light
+    pf = cu.linear_to_srgb(pf_linear_pos).clamp(0.0, 1.0)
     if "fg" in outputs:
         rendered["fg"] = _srgb_to_bgr_uint16_cpu(pf)
     if "cutout" in outputs:
         pf_linear_despilled = _despill_average_srgb_torch(pf_linear_pos, strength=despill_strength)
         if meta.get("cutout_linear", False):
-            pf_linear_despilled_resized = _resize_output_torch(pf_linear_despilled, meta).clamp(0.0, 1.0)
+            pf_linear_despilled_resized = pf_linear_despilled.clamp(0.0, 1.0)
             rendered["cutout"] = _srgb_to_bgra_uint16_cpu(pf_linear_despilled_resized, pa)
         else:
             pf_despill = _despill_average_srgb_torch(pf, strength=despill_strength)
@@ -735,6 +787,7 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                   hint_video_path: str | None):
     input_path = str(input_path)
     output_dir = str(output_dir)
+    torch.backends.cudnn.deterministic = bool(cfg.deterministic)  # corridorkey_respill
     cfg.temp_dir.mkdir(parents=True, exist_ok=True)
     os.makedirs(output_dir, exist_ok=True)
     is_dir = os.path.isdir(input_path)
@@ -760,6 +813,14 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             linear_brightness=cfg.linear_brightness,
             linear_contrast=cfg.linear_contrast,
             linear_contrast_pivot=cfg.linear_contrast_pivot)
+    if cfg.fit == "square":  # corridorkey_respill: the model runs at fit_size x fit_size
+        from corridorkey_respill.fit import make_square
+        make_square(meta, cfg.fit_size)
+        print(f"  --fit square: model runs at {cfg.fit_size}x{cfg.fit_size}, outputs resized back to "
+              f"{meta['output_hw'][1]}x{meta['output_hw'][0]} in linear light")
+    if cfg.hint_key is not None and cfg.hint_key.settings is None:  # corridorkey_respill: --screen auto, whole clip
+        from corridorkey_respill.fit import sample_frames_22
+        cfg.hint_key.prepare(sample_frames_22(input_path, meta))
     T_all = int(meta["num_frames"])
     H, W = meta["shape_hw"]
     if cfg.auto_vram:
@@ -783,21 +844,12 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
         if cfg.output_format not in ("video", "exr"):
             raise ValueError(f"unsupported output format: {cfg.output_format}")
         for name in sorted(cfg.outputs):
-            if name not in suffix:
+            if name not in suffix and name != "hint":
                 raise ValueError(f"unsupported output choice: {name}")
-            if use_exr:
-                channels = 4 if name == "cutout" else (1 if name == "alpha" else 3)
-                writers[name] = ExrSequenceWriter(
-                    os.path.join(output_dir, f"{clip_name}_{suffix[name]}_exr"),
-                    fps, (W_out, H_out), channels=channels,
-                    dtype=cfg.exr_dtype, frame_name=suffix[name])
-            else:
-                ext = ".mov" if name == "cutout" else ".mp4"
-                channels = 4 if name == "cutout" else 3
-                color_trc = "linear" if (name == "cutout" and cfg.cutout_linear) else "iec61966-2-1"
-                writers[name] = ThreadedVideoWriter(
-                    os.path.join(output_dir, f"{clip_name}_{suffix[name]}{ext}"),
-                    fps, (W_out, H_out), writer_cfg, channels=channels, color_trc=color_trc)
+        # corridorkey_respill: upstream's outputs, then one set per respill colour, the hint, the N / G parts
+        from corridorkey_respill.outputs import base_outputs, open_writers, render_extras
+        open_writers(writers, cfg, suffix, output_dir, clip_name, fps, (W_out, H_out), writer_cfg)
+        base_outs = base_outputs(cfg)
 
         # Write settings log file in the output folder
         settings_path = os.path.join(output_dir, f"{clip_name}_settings.txt")
@@ -824,6 +876,7 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                 sf.write(f"Hann Chunk: {cfg.hann_chunk}\n")
                 sf.write(f"Hann Stride: {cfg.hann_stride}\n")
                 sf.write(f"Low VRAM: {cfg.low_vram}\n")
+                sf.write(f"Deterministic: {cfg.deterministic}\n")
                 sf.write(f"Model Scale: {cfg.model_scale}\n")
                 sf.write(f"Num Frames: {cfg.num_frames}\n")
                 sf.write(f"Start Mode: {cfg.start_mode}\n")
@@ -831,11 +884,13 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                 sf.write(f"Linear Brightness: {cfg.linear_brightness}\n")
                 sf.write(f"Linear Contrast: {cfg.linear_contrast}\n")
                 sf.write(f"Linear Contrast Pivot: {cfg.linear_contrast_pivot}\n")
+                for key, value in cfg.settings_extra.items():  # corridorkey_respill
+                    sf.write(f"{key}: {value}\n")
         except Exception as e:
             print(f"[WARNING] Failed to write settings file: {e}")
 
         initial_hint = (
-            load_initial_hint_frame(initial_hint_path, meta)
+            load_initial_hint_frame(initial_hint_path, meta, cfg.hint_edit)
             if none_path(initial_hint_path) is not None else None
         )
         _phase1_setup(model, stage1_on_gpu=not cfg.low_vram)
@@ -849,6 +904,8 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             Path(str(foundation_prefix) + "_moge.f32"),
         ):
             safe_remove(p)
+        if model.foundations.rvm is not None or cfg.low_vram:  # corridorkey_respill
+            phase("Analysing the clip...")
         if model.foundations.rvm is not None:
             precompute_rvm_to_memmap(
                 model, input_path, meta, rvm_path,
@@ -889,22 +946,33 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                         logits = logits[0]
                 render_fn = (_render_predictions_exr_torch if use_exr
                              else _render_predictions_torch)
-                rendered = render_fn(meta, cfg.outputs, checker_t, logits[0])
+                rendered = render_fn(meta, base_outs, checker_t, logits[0])
+                rendered.update(render_extras(meta, cfg, checker_t, logits[0], render_fn,
+                                              _render_predictions_exr_torch))
                 for name, frames in rendered.items():
                     writers[name].write_many(frames)
                 del logits, baton_t, rgb_t, baton_np, rendered
+
+        def write_hint_frames(items):  # corridorkey_respill: --outputs hint (rendered like the matte)
+            hint = torch.stack([h for _t, h in items]).float()
+            logits_h = torch.cat([hint, hint.new_zeros(hint.shape[0], 3, *hint.shape[-2:])], 1)
+            render_h = _render_predictions_exr_torch if use_exr else _render_predictions_torch
+            writers["hint"].write_many(render_h(meta, {"alpha"}, checker_t, logits_h)["alpha"])
 
         hann_stage1_stream(
             model, input_path, meta, reader_cls=reader_cls,
             reader_kind=reader_kind, chunk=cfg.hann_chunk, stride=cfg.hann_stride,
             baton_path=baton_path, initial_hint=initial_hint,
-            initial_hint_quality=cfg.hint_quality,
+            initial_hint_quality=(cfg.hint_quality if cfg.first_frame_hint_quality is None  # corridorkey_respill
+                                  else cfg.first_frame_hint_quality),
             full_hint_video_path=hint_video_path,
             full_hint_quality=cfg.hint_quality,
             rvm_path=rvm_feat_path, foundation_paths=foundation_paths,
             carry_hint_from_aux=cfg.carry_hint,
             carry_hint_quality=cfg.carry_hint_quality,
-            on_baton_frames=None if cfg.low_vram else write_prediction_batches)
+            on_baton_frames=None if cfg.low_vram else write_prediction_batches,
+            hint_key=cfg.hint_key, hint_edit=cfg.hint_edit,
+            on_hint_frames=write_hint_frames if "hint" in writers else None)
 
         if cfg.low_vram:
             _phase2_setup(model)
@@ -912,6 +980,8 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                 baton_path, dtype=np.float16, mode="r",
                 shape=(T_all, model.stage1.d_16, H // 16, W // 16))
             reader = reader_cls(input_path, meta)
+            phase(f"Writing the outputs ({T_all} frames)...")  # corridorkey_respill
+            count = FrameCount(T_all)
             try:
                 for t0 in range(0, T_all, stage2_batch):
                     t1 = min(T_all, t0 + stage2_batch)
@@ -922,16 +992,20 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                     ]
                     write_prediction_batches(items)
                     del model_chunk, _display_chunk, _review_chunk, items
+                    count(t1)
             finally:
                 reader.close()
                 del baton
+        phase("Finishing the output files...")  # corridorkey_respill: the encoders catch up before the files close
     finally:
-        for writer in writers.values():
-            writer.release()
-        safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_rvm_feat.f16")
-        safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_baton.f16")
-        safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_foundation_cradio.f32")
-        safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_foundation_moge.f32")
-        torch.cuda.empty_cache()
-    print(f"  wrote {len(writers)} output video(s) for {clip_name} "
+        try:  # corridorkey_respill: every writer is released, and the temp files removed, even if one writer fails
+            from corridorkey_respill.outputs import release_all
+            release_all(writers)
+        finally:
+            safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_rvm_feat.f16")
+            safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_baton.f16")
+            safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_foundation_cradio.f32")
+            safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_foundation_moge.f32")
+            torch.cuda.empty_cache()
+    phase(f"Done: wrote {len(writers)} output{'' if len(writers) == 1 else 's'} for {clip_name} "  # corridorkey_respill
           f"({T_all} frames @ {W_out}x{H_out})")

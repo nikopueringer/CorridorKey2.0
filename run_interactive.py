@@ -2,11 +2,14 @@
 import argparse
 import json
 import os
+import shlex
 import sys
 import subprocess
 import tempfile
 import shutil
 from pathlib import Path
+
+from corridorkey_respill import launcher as respill_launcher
 
 DEFAULT_TEMP_DIR = str(Path(tempfile.gettempdir()) / "corridorkey_v2")
 
@@ -143,7 +146,7 @@ def resolve_image_seq_dirs(dir_path):
 def check_image_sequence_dir(dir_path):
     input_dir, alphahint_dir = resolve_image_seq_dirs(dir_path)
     if input_dir:
-        image_extensions = {'.png', '.jpg', '.jpeg', '.exr', '.tiff', '.tif', '.webp', '.dpx'}
+        image_extensions = {'.png', '.jpg', '.jpeg', '.exr', '.tiff', '.tif', '.webp'}  # (DPX cannot be read)
         try:
             for file in input_dir.iterdir():
                 if file.is_file() and file.suffix.lower() in image_extensions:
@@ -235,10 +238,58 @@ def prompt_hann_window():
     hann_stride = int(prompt_input("Enter Hann Stride (integer):", default="24"))
     return hann_chunk, hann_stride
 
+def format_command(cmd, windows=None):
+    """corridorkey_respill: the command quoted for this system's shell, so it can be copied and run."""
+    if not (os.name == "nt" if windows is None else windows):
+        return shlex.join(cmd)
+    return " ".join(_windows_arg(str(a)) for a in cmd)
+
+def _windows_arg(arg):
+    """One argument for cmd.exe: quoted (by the C runtime's rules, as subprocess.list2cmdline does) when it has a
+    space, a quote or a character cmd would act on (& | < > ^ ( )); unchanged otherwise."""
+    if arg and not any(c in arg for c in ' \t"&|<>^()'):
+        return arg
+    out, backslashes = ['"'], 0
+    for c in arg:
+        if c == "\\":
+            backslashes += 1
+            continue
+        out.append("\\" * (backslashes * 2 + 1) + c if c == '"' else "\\" * backslashes + c)
+        backslashes = 0
+    out.append("\\" * (backslashes * 2) + '"')
+    return "".join(out)
+
+def run_recolor(runs):
+    """corridorkey_respill: run recolor.py once per clip (its argument lists from respill_launcher.ask_recolor)."""
+    package_root = Path(__file__).resolve().parent
+    cmds = [[sys.executable, str(package_root / "recolor.py"), *args] for args in runs]
+    print_header("New Colours From Saved Parts")
+    for cmd in cmds:
+        print(f"{Colors.BOLD}{Colors.YELLOW}{format_command(cmd)}{Colors.RESET}\n")
+    if not prompt_confirm(f"Do you want to run {'this command' if len(cmds) == 1 else 'these commands'} now?",
+                          default=True):
+        print("Canceled.")
+        return
+    for cmd in cmds:
+        out_dir = cmd[cmd.index("--output_dir") + 1]
+        try:
+            process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            for line in process.stdout:
+                print(line, end="")
+            process.wait()
+            if process.returncode == 0:
+                print(f"\n{Colors.BOLD}{Colors.GREEN}[SUCCESS] New colours written to: {out_dir}{Colors.RESET}\n")
+            else:
+                print(f"\n{Colors.BOLD}{Colors.YELLOW}[ERROR] recolor.py failed with exit code "
+                      f"{process.returncode}{Colors.RESET}\n")
+        except KeyboardInterrupt:
+            print(f"\n{Colors.YELLOW}[INTERRUPTED] Canceled by user.{Colors.RESET}\n")
+            break
+
 def main():
     if os.name == "nt":
         os.system("")  # enables ANSI colors in the Windows console
-    print_header("CorridorKey v2 Interactive Runner")
+    print_header("CorridorKey v2 Interactive Runner (despill / respill fork)")
     
     # 1. Resolve Input Path
     input_path_str = ""
@@ -254,6 +305,21 @@ def main():
         sys.exit(1)
         
     print(f"Resolved input path: {Colors.GREEN}{input_path}{Colors.RESET}")
+
+    ui = respill_launcher.UI(prompt_choices, prompt_confirm, prompt_input, print_subheader)
+    # corridorkey_respill: parts saved by an earlier run (--save_parts) give new colours without the network
+    seq_dir = check_image_sequence_dir(input_path)[0]
+    clips = get_batch_clips(input_path) if os.path.isdir(input_path) and not seq_dir else [Path(input_path)]
+    recolor_runs = respill_launcher.ask_recolor(ui, input_path, clips)
+    if recolor_runs is not None:
+        run_recolor(recolor_runs)
+        sys.exit(0)
+    if os.path.isdir(input_path) and not seq_dir and not clips:  # (said before the model questions, not after)
+        print(f"{Colors.YELLOW}[ERROR] Directory contains no supported video clips or frame subdirectories: {input_path}{Colors.RESET}")
+        sys.exit(1)
+
+    # corridorkey_respill: model, fit and respill colours first (they decide which hint options exist)
+    choice = respill_launcher.ask_model(ui)
     
     is_image_seq_dir = False
     seq_input_dir = None
@@ -296,24 +362,14 @@ def main():
         no_carry_hint = False
         carry_hint_quality = 0.95
         
+        matte_edit_args = []
         if any_have_hints:
             print_subheader("Hint Configuration for Batch Clips")
-            q_choice = prompt_choices(
-                "Select Hint Trust/Quality (applied to clips with AlphaHints):",
-                [
-                    "High Quality (0.95 - clean artist-provided matte)",
-                    "Medium Quality (0.75 - rough automated hint)",
-                    "Custom Value (0.0 to 1.0)"
-                ],
-                default=2
-            )
-            if q_choice == 1:
-                hint_quality = 0.95
-            elif q_choice == 2:
-                hint_quality = 0.75
-            else:
-                hint_quality = prompt_input("Enter custom quality value [0.0 - 1.0]", default="0.75", validator=lambda v: float(v) if 0.0 <= float(v) <= 1.0 else None)
-                
+            # corridorkey_respill: None = the model's default trust for each hint kind
+            hint_quality = respill_launcher.ask_quality(ui, choice, "clips with AlphaHints")
+            matte_edit_args = respill_launcher.ask_matte_edits(ui)
+
+        if any_have_hints and not choice.gf:
             if has_video_hint:
                 is_authoritative = prompt_confirm("Should video hints be authoritative on every frame (disabling predicted carry)?", default=False)
                 no_carry_hint = is_authoritative
@@ -324,6 +380,23 @@ def main():
                     default="0.95",
                     validator=lambda v: float(v) if 0.0 <= float(v) <= 1.0 else None
                 )
+
+        # corridorkey_respill: clips without a hint file - GreenFormer always keys them automatically
+        def _keyed(c):  # no matte for this clip (for GreenFormer also: only a first-frame image)
+            h = resolve_image_seq_dirs(c)[1] if c.is_dir() else find_alpha_hint(c)
+            return h is None or (choice.gf and not c.is_dir()
+                                 and h.suffix.lower() not in {'.mp4', '.mov', '.avi', '.mkv', '.webm'})
+        any_keyed = any(_keyed(c) for c in batch_clips)
+        no_hint_key = choice.gf
+        if not choice.gf and any_keyed:
+            no_hint_key = prompt_choices(
+                "For clips without an AlphaHint:",
+                ["No hint (the model picks the subject)",
+                 "Automatic key (an HSV key of the plate on every frame)"], default=1) == 2
+        key_screen = respill_launcher.ask_screen(ui) if (no_hint_key and any_keyed) else "auto"
+        key_quality = (respill_launcher.ask_quality(ui, choice, "the automatic key")
+                       if (no_hint_key and any_keyed) else None)
+        no_hint_label = "Automatic Key" if no_hint_key else "No Hint"
 
         # Output configurations
         output_choice = input(f"\n{Colors.BOLD}{Colors.BLUE}The default setting exports all four outputs: alpha, fg, cutout, and checker. To customize, enter any numbers separated by space or press Enter to keep all outputs:{Colors.RESET}\n"
@@ -348,10 +421,12 @@ def main():
                     pass
             if not outputs:
                 outputs = ["alpha", "fg", "cutout", "checker"]
+        outputs = respill_launcher.fix_outputs(choice, outputs)  # corridorkey_respill
         print(f"Selected outputs: {Colors.GREEN}{', '.join(outputs)}{Colors.RESET}")
+        format_args = respill_launcher.ask_output_format(ui)  # corridorkey_respill: video or EXR
 
         cutout_linear = False
-        if "cutout" in outputs:
+        if "cutout" in outputs and not format_args:  # (EXR cutouts are always scene-linear)
             print_subheader("Cutout Color Space & Alpha Mode")
             cutout_choice = prompt_choices(
                 "Select Cutout Color Space & Alpha Mode:",
@@ -364,7 +439,7 @@ def main():
             cutout_linear = (cutout_choice == 2)
 
         despill_strength = 0.5
-        if "cutout" in outputs or "checker" in outputs:
+        if ("cutout" in outputs or "checker" in outputs) and not choice.fork:  # the fork's models are despilled
             print_subheader("Despill Configuration")
             val = prompt_input(
                 "Enter despill strength [0.0 - 1.0] (0.0 is no despill, 1.0 is full despill)",
@@ -388,8 +463,8 @@ def main():
             )
             frame_dir_linear = (gamma_choice == 1)
 
-        # VRAM profile
-        vram_choice = prompt_choices(
+        # VRAM profile (corridorkey_respill: GreenFormer runs frame by frame and has none)
+        vram_choice = 1 if choice.gf else prompt_choices(
             "Select GPU Memory Profile:",
             [
                 "Auto - detect free GPU memory and pick the best settings that fit each clip",
@@ -448,7 +523,7 @@ def main():
         for idx, clip in enumerate(batch_clips, 1):
             if clip.is_dir():
                 _, seq_hint_dir = resolve_image_seq_dirs(clip)
-                hint_str = f"using {seq_hint_dir.name}" if seq_hint_dir else "No Hint"
+                hint_str = f"using {seq_hint_dir.name}" if seq_hint_dir else no_hint_label
                 print(f"  {idx}) {Colors.CYAN}{clip.name}{Colors.RESET} (Image Sequence) -> running in {Colors.GREEN}{hint_str}{Colors.RESET} mode")
             else:
                 hint = find_alpha_hint(clip)
@@ -456,7 +531,7 @@ def main():
                     hint_type = "Full Hint Video" if hint.suffix.lower() in {'.mp4', '.mov', '.avi', '.mkv', '.webm'} else "First-Frame Hint"
                     print(f"  {idx}) {Colors.CYAN}{clip.name}{Colors.RESET} -> running in {Colors.GREEN}{hint_type}{Colors.RESET} mode (using {hint.name})")
                 else:
-                    print(f"  {idx}) {Colors.CYAN}{clip.name}{Colors.RESET} -> running in {Colors.YELLOW}No Hint{Colors.RESET} mode")
+                    print(f"  {idx}) {Colors.CYAN}{clip.name}{Colors.RESET} -> running in {Colors.YELLOW}{no_hint_label}{Colors.RESET} mode")
 
         confirm_batch = prompt_confirm(f"Do you want to run this batch of {len(batch_clips)} clips now?", default=True)
         if not confirm_batch:
@@ -481,7 +556,7 @@ def main():
                     clip_inference_mode = 3
                     print(f"Applying companion AlphaHint image sequence: {Colors.CYAN}{seq_hint_dir.name}{Colors.RESET}")
                 else:
-                    print("Running image sequence in No Hint mode.")
+                    print(f"Running image sequence in {no_hint_label} mode.")
             else:
                 clip_input_to_pass = str(clip)
                 hint = find_alpha_hint(clip)
@@ -495,7 +570,7 @@ def main():
                         clip_inference_mode = 2
                         print(f"Applying companion First-Frame Hint image: {Colors.CYAN}{hint.name}{Colors.RESET}")
                 else:
-                    print(f"Running clip in {Colors.YELLOW}No Hint{Colors.RESET} mode.")
+                    print(f"Running clip in {Colors.YELLOW}{no_hint_label}{Colors.RESET} mode.")
 
             # Resolve output directory
             if custom_output_parent:
@@ -508,23 +583,38 @@ def main():
             cmd = [sys.executable, str(package_root / "infer.py")]
             cmd.extend(["--input", clip_input_to_pass])
             cmd.extend(["--output_dir", output_dir])
-            
+            cmd.extend(choice.model_args())  # corridorkey_respill
+
+            if clip_hint_first_frame and choice.gf:
+                print(f"{Colors.YELLOW}GreenFormer cannot use a first-frame hint: keying this clip automatically "
+                      f"instead.{Colors.RESET}")
+                clip_hint_first_frame, clip_inference_mode = None, 1
             if clip_hint_first_frame:
                 cmd.extend(["--hint_first_frame", clip_hint_first_frame])
             if clip_hint_video_path:
                 cmd.extend(["--hint_video", clip_hint_video_path])
                 
             if clip_inference_mode in (2, 3) and (clip_hint_first_frame or clip_hint_video_path):
-                cmd.extend(["--hint_quality", str(hint_quality)])
-                if no_carry_hint:
+                cmd.extend(matte_edit_args)
+                if hint_quality is not None:
+                    cmd.extend(["--hint_quality", str(hint_quality)])
+                if choice.gf:
+                    pass
+                elif no_carry_hint:
                     cmd.append("--no_carry_hint")
                 else:
                     cmd.extend(["--carry_hint_quality", str(carry_hint_quality)])
+            elif no_hint_key:
+                cmd.extend(["--hint", "key", "--screen", key_screen])
+                if key_quality is not None:
+                    cmd.extend(["--hint_quality", str(key_quality)])
                     
             cmd.extend(["--outputs"] + outputs)
+            cmd.extend(format_args)
             if cutout_linear:
                 cmd.append("--cutout_linear")
-            cmd.extend(["--despill_strength", str(despill_strength)])
+            if not choice.fork:
+                cmd.extend(["--despill_strength", str(despill_strength)])
             if clip.is_dir() and frame_dir_linear:
                 cmd.append("--frame_dir_linear")
             
@@ -541,7 +631,8 @@ def main():
                 cmd.extend(["--num_frames", str(num_frames)])
                 cmd.extend(["--start_mode", start_mode])
 
-            print(f"Running command: {' '.join(cmd)}\n")
+            print(f"Running command: {format_command(cmd)}\n")
+            print("Starting up (loading PyTorch)...")  # corridorkey_respill
             try:
                 # Pre-set offline mode variables
                 env = os.environ.copy()
@@ -585,7 +676,19 @@ def main():
                     print(f"Selected mode: {Colors.GREEN}Full Hint Video (using auto-discovered directory){Colors.RESET}")
         else:
             discovered_hint = find_alpha_hint(input_path)
-            if discovered_hint:
+            # corridorkey_respill: a single image is a first-frame matte, as in batch mode, not a hint video
+            hint_is_image = (discovered_hint is not None
+                             and discovered_hint.suffix.lower() not in {'.mp4', '.mov', '.avi', '.mkv', '.webm'})
+            if hint_is_image and choice.gf:
+                print(f"\n{Colors.YELLOW}>>> Found {discovered_hint.name}, a single image: GreenFormer needs a matte "
+                      f"for every frame, so it is not used.{Colors.RESET}")
+            elif hint_is_image:
+                print(f"\n{Colors.YELLOW}>>> Found matching AlphaHint image: {discovered_hint.name}{Colors.RESET}")
+                if prompt_confirm("Would you like to use this image as the First-Frame Hint?", default=True):
+                    hint_first_frame = str(discovered_hint)
+                    inference_mode = 2
+                    print(f"Selected mode: {Colors.GREEN}First-Frame Hint (using auto-discovered image){Colors.RESET}")
+            elif discovered_hint:
                 print(f"\n{Colors.YELLOW}>>> Found matching AlphaHint file: {discovered_hint.name}{Colors.RESET}")
                 use_discovered = prompt_confirm(f"Would you like to use this file as the Full Hint Video?", default=True)
                 if use_discovered:
@@ -595,16 +698,18 @@ def main():
                 
         # 3. Prompt for Inference Mode if not already selected via auto-hint
         if inference_mode == 1 and not hint_video_path:
+            # corridorkey_respill: 4 = automatic key; GreenFormer needs a hint on every frame
+            modes = ([4, 3] if choice.gf else [1, 4, 2, 3])
+            labels = {1: "No Hint (Model automatically selects the foreground subject)",
+                      4: "Automatic Key (an HSV key of the plate on every frame)",
+                      2: "First-Frame Hint (Provide starting matte image/directory)",
+                      3: "Full Hint Video (Provide a matte/roto video/directory for every frame)"}
             mode_choice = prompt_choices(
                 "Choose Inference Mode:",
-                [
-                    "No Hint (Model automatically selects the foreground subject)",
-                    "First-Frame Hint (Provide starting matte image/directory)",
-                    "Full Hint Video (Provide a matte/roto video/directory for every frame)"
-                ],
+                [labels[m] for m in modes],
                 default=1
             )
-            inference_mode = mode_choice
+            inference_mode = modes[mode_choice - 1]
             
             if inference_mode == 2:
                 discovered_first_frame = find_first_frame_hint(input_path)
@@ -627,35 +732,19 @@ def main():
 
         # 4. Prompt for carry-hint details
         no_carry_hint = False
-        hint_quality = 0.75
+        hint_quality = None  # corridorkey_respill: None = the model's default trust for this hint
         carry_hint_quality = 0.95
-        
+        matte_edit_args = []
+        key_screen = "auto"
+
+        if inference_mode == 4:
+            key_screen = respill_launcher.ask_screen(ui)
+            hint_quality = respill_launcher.ask_quality(ui, choice, "the automatic key")
         if inference_mode in (2, 3):
+            matte_edit_args = respill_launcher.ask_matte_edits(ui)
+        if inference_mode in (2, 3) and not choice.gf:
             # Ask for hint quality
-            q_choice = prompt_choices(
-                "Select Hint Trust/Quality:",
-                [
-                    "High Quality (0.95 - clean artist-provided matte)",
-                    "Medium Quality (0.75 - rough automated hint)",
-                    "Custom Value (0.0 to 1.0)"
-                ],
-                default=2
-            )
-            if q_choice == 1:
-                hint_quality = 0.95
-            elif q_choice == 2:
-                hint_quality = 0.75
-            else:
-                def val_quality(v):
-                    try:
-                        f = float(v)
-                        if 0.0 <= f <= 1.0:
-                            return f
-                    except ValueError:
-                        pass
-                    print("Please enter a float value between 0.0 and 1.0.")
-                    return None
-                hint_quality = prompt_input("Enter custom quality value [0.0 - 1.0]", default="0.75", validator=val_quality)
+            hint_quality = respill_launcher.ask_quality(ui, choice, "your matte")
                 
             if inference_mode == 3:
                 # Full hint video has carry options
@@ -693,11 +782,12 @@ def main():
                     pass
             if not outputs:
                 outputs = ["alpha", "fg", "cutout", "checker"]
-                
+        outputs = respill_launcher.fix_outputs(choice, outputs)  # corridorkey_respill
         print(f"Selected outputs: {Colors.GREEN}{', '.join(outputs)}{Colors.RESET}")
+        format_args = respill_launcher.ask_output_format(ui)  # corridorkey_respill: video or EXR
 
         cutout_linear = False
-        if "cutout" in outputs:
+        if "cutout" in outputs and not format_args:  # (EXR cutouts are always scene-linear)
             cutout_choice = prompt_choices(
                 "Select Cutout Color Space & Alpha Mode:",
                 [
@@ -709,7 +799,7 @@ def main():
             cutout_linear = (cutout_choice == 2)
 
         despill_strength = 0.5
-        if "cutout" in outputs or "checker" in outputs:
+        if ("cutout" in outputs or "checker" in outputs) and not choice.fork:  # the fork's models are despilled
             print_subheader("Despill Configuration")
             val = prompt_input(
                 "Enter despill strength [0.0 - 1.0] (0.0 is no despill, 1.0 is full despill)",
@@ -732,8 +822,8 @@ def main():
             )
             frame_dir_linear = (gamma_choice == 1)
 
-        # 6. VRAM profile
-        vram_choice = prompt_choices(
+        # 6. VRAM profile (corridorkey_respill: GreenFormer runs frame by frame and has none)
+        vram_choice = 1 if choice.gf else prompt_choices(
             "Select GPU Memory Profile:",
             [
                 "Auto - detect free GPU memory and pick the best settings that fit each clip",
@@ -844,6 +934,10 @@ def main():
                     else:
                         # Try to auto-discover full hint video in new folder
                         discovered = find_alpha_hint(input_path)
+                        if discovered and discovered.suffix.lower() not in {'.mp4', '.mov', '.avi', '.mkv', '.webm'}:
+                            print(f"{Colors.YELLOW}>>> {discovered.name} is a single image, not a hint for every "
+                                  f"frame: not used.{Colors.RESET}")  # corridorkey_respill
+                            discovered = None
                         if discovered:
                             print(f"{Colors.YELLOW}>>> Found matching AlphaHint file: {discovered.name}{Colors.RESET}")
                             hint_video_path = str(discovered)
@@ -874,6 +968,7 @@ def main():
             input_path_to_pass = str(seq_input_dir) if is_image_seq_dir else input_path
             cmd.extend(["--input", input_path_to_pass])
             cmd.extend(["--output_dir", output_dir])
+            cmd.extend(choice.model_args())  # corridorkey_respill
             
             if hint_first_frame:
                 cmd.extend(["--hint_first_frame", hint_first_frame])
@@ -881,16 +976,26 @@ def main():
                 cmd.extend(["--hint_video", hint_video_path])
                 
             if inference_mode in (2, 3) and (hint_first_frame or hint_video_path):
-                cmd.extend(["--hint_quality", str(hint_quality)])
-                if no_carry_hint:
+                cmd.extend(matte_edit_args)
+                if hint_quality is not None:
+                    cmd.extend(["--hint_quality", str(hint_quality)])
+                if choice.gf:
+                    pass
+                elif no_carry_hint:
                     cmd.append("--no_carry_hint")
                 else:
                     cmd.extend(["--carry_hint_quality", str(carry_hint_quality)])
+            elif inference_mode == 4:
+                cmd.extend(["--hint", "key", "--screen", key_screen])
+                if hint_quality is not None:
+                    cmd.extend(["--hint_quality", str(hint_quality)])
                     
             cmd.extend(["--outputs"] + outputs)
+            cmd.extend(format_args)
             if cutout_linear:
                 cmd.append("--cutout_linear")
-            cmd.extend(["--despill_strength", str(despill_strength)])
+            if not choice.fork:
+                cmd.extend(["--despill_strength", str(despill_strength)])
             if is_image_seq_dir and frame_dir_linear:
                 cmd.append("--frame_dir_linear")
             
@@ -909,13 +1014,13 @@ def main():
 
             # Execute
             print_header("Executing Inference Command")
-            print(f"Command:\n{Colors.BOLD}{Colors.YELLOW}{' '.join(cmd)}{Colors.RESET}\n")
+            print(f"Command:\n{Colors.BOLD}{Colors.YELLOW}{format_command(cmd)}{Colors.RESET}\n")
             
             confirm_run = prompt_confirm("Do you want to run this command now?", default=True)
             if not confirm_run:
                 print("Skipping this video.\n")
                 continue
-                
+            print("Starting up (loading PyTorch)...")  # corridorkey_respill
             try:
                 # Pre-set offline mode variables
                 env = os.environ.copy()

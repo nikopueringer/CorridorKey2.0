@@ -37,3 +37,14 @@ the Apache License 2.0, also reproduced in `third_party/MoGe/LICENSE`.
 - Use: frozen recurrent video feature extractor. `corridorkey/rvm.py` is a
   PyTorch port of the reference architecture; weights are downloaded to
   `vfms/rvm/`.
+
+## Hiera (the GreenFormer encoder)
+
+- Publisher: Meta Platforms, Inc.
+- Source: https://github.com/facebookresearch/hiera; the PyTorch implementation used here is timm's
+  `hiera_base_plus_224.mae_in1k_ft_in1k` (https://github.com/huggingface/pytorch-image-models)
+- License: Apache License 2.0 (Hiera code and timm); Creative Commons Attribution-NonCommercial 4.0 International
+  (Hiera's model weights, https://github.com/facebookresearch/hiera/blob/main/LICENSE.models)
+- Use: the image encoder of the GreenFormer models (`--arch gf`), the network of the original CorridorKey. The fork
+  builds the encoder with timm without downloading any weights; its GreenFormer weight files are fine-tuned
+  from the original CorridorKey v1.0 weights, whose encoder was initialised from the Hiera weights above.

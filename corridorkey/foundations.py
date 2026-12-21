@@ -202,7 +202,8 @@ class FrozenFoundations(nn.Module):
             from safetensors.torch import load_file
             stats = load_file(str(path), device='cpu')
         else:
-            stats = torch.load(path, map_location='cpu', weights_only=False)
+            # corridorkey_respill: pickled files are never opened
+            raise RuntimeError(f"{path}: only .safetensors foundation stats are loaded")
         for key in ('moge_mean', 'moge_std', 'rvm_mean', 'rvm_std',
                     'cradio_mean', 'cradio_std'):
             if key in stats and hasattr(self, key):

@@ -1,626 +1,319 @@
-# CorridorKey 2.0
+<p align="center">
+  <img src="docs/logo.gif" width="300" alt="The CorridorKey mark on a green screen; a diagonal wipe keys it out and removes the green spill">
+</p>
 
-Welcome to CorridorKey 2.0! You may rest easy, weary artist. The green beast has been slain. The CorridorKey 2.0 model was designed and trained by Zachary Harris, in direct collaboration with Niko and Corridor Digital.
+# CorridorKey 2.0: Despill & Respill
 
-# Check out our official plugin!
+This fork of [CorridorKey 2.0](https://github.com/nikopueringer/CorridorKey2.0) runs models that key, despill and
+relight the spill in a single pass. For every frame one network pass gives:
 
-The most requested feature we've heard this year- "Can you make a plugin for my favorite software?
+- **alpha**, the matte;
+- **A**, the despilled foreground: the screen's spill turned neutral;
+- **N**, the foreground with the screen's light removed;
+- **G**, the foreground with the screen's light turned neutral grey.
 
-...yes! Finally!
+Any respill colour is then a formula, in scene-linear light:
 
-Led by Ale Alvaro, we now have a plugin (and stand-alone app) available for almost every media software package. A one-time purchase gets you access to ALL OF THEM.
-**[corridorkey.com](https://corridorkey.com)**
+    FG(m) = N + m · (G − N)
 
-...And for those of you that want to experiment, tinker, and build your own python tools, welcome to the CorridorKey 2.0 repo! You may use this model and software freely, for commercial or personal work. See the license for more details, but that's it in a nutshell. Enjoy!
+where `m` is the new light in linear RGB, relative to the screen's brightness (`m = 0` is N, `m = (1, 1, 1)` is G).
+Every colour therefore comes from the same pass, at almost no extra cost, and the matte never depends on the colour.
 
-Any business or research inquiries for Zac can be directed to z.brooks.harris@gmail.com
+![A green-screen shot of an arm holding up a blue shirt, and what one pass of the default model gives for it: the matte, a classic despill for comparison, the despilled foreground (A), the foreground with the screen's light removed (N) and turned grey (G), and relit orange (ff8800)](docs/one_pass_every_colour.png)
 
+<sub>Footage: "Sheen", one of Hollywood Camera Work's
+[free green screen plates](https://www.hollywoodcamerawork.com/green-screen-plates.html).</sub>
+
+The fork runs two networks: CorridorKey 2 (CK2, the default) and GreenFormer. [Models](#models) lists them and says
+which to use.
+
+It is based on upstream commit `485f5e9`. Everything upstream does still works with the stock weights
+(`--model stock`); see [upstream's documentation](#upstreams-documentation).
 
 ## Setup
 
-You need an NVIDIA GPU (currently RTX 30-series or newer) with at least 4 GB of VRAM
-for footage up to 1440p, or 6 GB for 4K, `ffmpeg` on your PATH, and a Python
-environment with CUDA-enabled PyTorch installed. On smaller cards, see [Long Clips And Low VRAM](#long-clips-and-low-vram).
-This package was tested with:
+Like upstream, the fork needs an NVIDIA GPU and a Python environment with a CUDA build of PyTorch.
+The default model needs a GPU with at least 6 GB of memory. With more memory it looks at more frames at once (8 on an
+8 GB card, 24 on 16 GB), which keeps the matte steadier from frame to frame; the fork picks these settings by itself.
+Installing the requirements also needs [Git](https://git-scm.com), because one of them is fetched from GitHub. The
+commands below create the environment (`requirements.txt` is upstream's, unchanged).
 
-```
-torch==2.9.1
-torchvision==0.24.1
-```
-
-From the repository root, create an environment, install PyTorch and the
-remaining dependencies, and download the model weights (about 5 GB):
+`ffmpeg` is needed only for video output: EXR output works without it, and video files are read without it. The
+`imageio-ffmpeg` package in the commands below puts one inside the Python environment, and the fork finds it there
+(also when the venv is not activated). An ffmpeg on the system PATH is used first; `--ffmpeg_bin` picks a specific one.
 
 ```
 python -m venv venv
-source venv/bin/activate
+source venv/bin/activate                    # Windows: venv\Scripts\activate
 pip install torch==2.9.1 torchvision==0.24.1 --index-url https://download.pytorch.org/whl/cu128
-pip install -r requirements.txt
+pip install -r requirements.txt hf_xet imageio-ffmpeg
 python scripts/download_weights.py
 ```
 
-The download script fetches:
+`download_weights.py` fetches the fork's four models from Hugging Face into `weights/` (6.1 GB; one repository each,
+[davvoj/CorridorKeyDespill-ck2-2048](https://huggingface.co/davvoj/CorridorKeyDespill-ck2-2048) and so on), then the
+stock weights and the three foundation models (about 5 GB). It checks each of the fork's models against its checksum
+in `models.json`, and skips what is already there. `--fork_models ck2-2048 ck2-1024` fetches only the models named, and
+`--skip_fork` none of them. `hf_xet` only makes the Hugging Face downloads faster.
 
-- the CorridorKey 2.0 weights from
-  [Hugging Face](https://huggingface.co/nikopueringer/CorridorKey2.0) into
-  `weights/`
-- the three frozen foundation models CorridorKey builds on, from their original
-  publishers, into `vfms/`: C-RADIOv4-SO400M (NVIDIA), MoGe-2 ViT-B
-  (Microsoft), and RVM small (Google DeepMind)
+The fork is tested with torch 2.9.1, the version upstream uses and the commands above install. Newer torch versions
+should work too: upstream fails on them, and the fork includes a fix.
 
-After that everything loads from those local folders.
-
-## Drag-And-Drop Launcher
-
-The easiest way to run CorridorKey is to drag a clip, a frame-sequence folder,
-or a folder of clips onto the launcher in the repository root:
-
-- **Windows:** `CorridorKey_DRAG_CLIPS_HERE.bat`
-- **Linux:** `CorridorKey_DRAG_CLIPS_HERE.sh` (or run it in a terminal and drop
-  the clip into the terminal when asked)
-
-It walks you through the inference mode, outputs, and GPU memory profile, then
-runs the job. The launcher uses the `venv` created during setup if it exists.
-It also picks up companion hint files next to the input automatically
-(`<clip>FrameHint.png` for a first-frame hint, `<clip>_AlphaHint.mp4` for a
-full hint video).
-
-You can also start the same guided session directly:
+## Quick start
 
 ```
-python run_interactive.py /path/to/clip.mp4
+python infer.py --input shot.mp4 --output_dir out --respill auto black ff8800 --outputs alpha fg cutout --output_format exr
 ```
 
-## Quick Start
+The fork's examples are one line each, so they run in any shell. Upstream's README breaks its examples over several
+lines with `\`, which Windows' cmd and PowerShell do not understand: on Windows, join them into one line.
 
-From the repository root:
+From one network pass, this writes:
 
-```
-python infer.py \
-  --input /path/to/input.mp4 \
-  --output_dir /path/to/output
-```
+- the matte: `shot_alpha_exr`;
+- for `auto`, the despilled foreground (`shot_fg_exr`) and the cutout, the same foreground with the matte as its
+  transparency, ready to put over a new background (`shot_cutout_exr`);
+- the same two for each respill colour, here `black` and `ff8800` (orange): `shot_fg_black_exr`,
+  `shot_cutout_black_exr`, `shot_fg_ff8800_exr`, `shot_cutout_ff8800_exr`.
 
-This runs native-resolution inference with no external hint. By default it
-writes:
+The guided launcher (`CorridorKey_DRAG_CLIPS_HERE.sh` / `.bat`, or `python run_interactive.py <clip>`) asks for the
+model, fit, colours and hint first, then upstream's questions, plus the output format: video previews (upstream's
+default) or EXR sequences (scene-linear, keeps HDR values above 1; half or full float). Its default model is
+"CorridorKey 2, size chosen per clip": in a batch folder each clip gets the 1024 or 2048 model by its own size. When
+an earlier run saved the N / G parts, it offers new colours from them first, without the network (see
+[below](#--save_parts-and-recolorpy)).
 
-- `alpha`: predicted matte as a video preview.
-- `fg`: predicted foreground RGB as a video preview.
+## Controls
 
-Native resolution is always preserved. The model reflect-pads internally to its
-required shape quantum and crops back to the original size for output.
+### `--fit square` or `--fit native`
 
-## Choosing An Inference Mode
+How a frame is shaped for the network.
 
-CorridorKey can run with no hints, a single first-frame hint, or a full hint
-video. The right mode depends on what information you have and how much you want
-the model to decide for itself.
+- `square`: the frame is resized to the square the model was trained at (1024 × 1024 or 2048 × 2048), and every
+  output is resized back to the frame's own size. This is how the models were trained.
+- `native`: the frame keeps its own size and shape, as in upstream. CK2 only.
 
-### No Hint
-
-```
-python infer.py \
-  --input shot.mp4 \
-  --output_dir out_no_hint
-```
-
-Use this when no matte or object hint is available. The model decides what the
-foreground subject is.
-
-Tradeoffs:
-
-- Fastest setup because no hint asset is needed.
-- Useful for quick tests and simple shots.
-- Less controlled when multiple plausible subjects are present.
-- The model may make a different subject-selection decision than you intended.
-
-### First-Frame Hint
+`square` is the default for the CK2 models, because it gave cleaner mattes on real footage. GreenFormer always runs
+at its square size, so it refuses `--fit native`. The stock weights always run at the frame's own size, as in
+upstream.
 
 ```
-python infer.py \
-  --input shot.mp4 \
-  --output_dir out_frame1_hint \
-  --hint_first_frame frame_0001_matte.png \
-  --hint_quality 0.95
+python infer.py --input shot.mp4 --output_dir out --arch ck2 --size 1024 --fit square
+python infer.py --input shot.mp4 --output_dir out --fit native
 ```
 
-Use this when you can provide a good matte for the first frame. The hint should
-be a single-channel matte or an image with an alpha channel: white means subject,
-black means background.
+### `--hint none | key | first-frame | video`
 
-By default, Hann carry is enabled. This means the model uses its own predicted
-auxiliary matte from overlapping Hann windows as a continuing hint signal after
-the first explicit hint.
+The alpha hint tells the model what the subject is.
 
-Tradeoffs:
+| `--hint` | What the model gets | CK2 trust (`--hint_quality`) | GreenFormer |
+|---|---|---|---|
+| `none` | nothing: the model picks the subject | - | refused: it needs a hint on every frame |
+| `key` | an automatic colour key of every frame (screen colour from `--screen`, detected by default) | 0.5 | the default |
+| `first-frame` | your matte for frame 1 (`--hint_first_frame FILE`) | 0.95 | refused: it works frame by frame |
+| `video` | your matte for every frame (`--hint_video FILE_OR_FOLDER`) | 0.75 | yes |
 
-- Usually the best practical mode when only a starting matte is available.
-- Gives the model a clear object identity at the beginning of the shot.
-- Can track through time without requiring a full hint video.
-- Can drift if the shot is long, crowded, or has large occlusions.
-- Larger Hann windows can improve continuity but cost more VRAM.
+`--hint` defaults to `none` for CK2 and `key` for GreenFormer. Upstream's `--hint_first_frame` / `--hint_video`
+alone still pick their mode. Given both, CK2 uses your matte for frame 1 and the hint video for the other frames, each
+with its own trust (0.95 for frame 1, 0.75 for the rest), since a hand-made matte is usually cleaner than a hint video.
+`--hint_quality` overrides the trust, for both when both are given; GreenFormer has no such input and refuses it.
 
-### Full Hint Video
+**The key** (`--hint key`) is the same automatic colour key the models were trained with. It needs to know the
+screen colour, because a green key marks a whole blue-screen frame as subject:
 
-```
-python infer.py \
-  --input shot.mp4 \
-  --output_dir out_full_hint \
-  --hint_video hint_matte_video.mp4 \
-  --hint_quality 0.95
-```
-
-Use this when you have a matte, roto pass, garbage matte, or other subject hint
-for every frame.
-
-Tradeoffs:
-
-- Most controlled mode.
-- Best when an external tool or artist pass already knows the intended subject.
-- The output will tend to follow systematic bias in the hint, so a hint that is
-  too eroded, too dilated, or attached to the wrong subject can steer the result
-  in that direction.
-- If you want the full hint video to be used directly on every pass, add
-  `--no_carry_hint`. Otherwise, carried model hints are used on overlapping
-  frames while explicit hints are still used for non-carried frames.
-
-### Full Hint Video Without Carry
+- `--screen green` or `--screen blue`;
+- `--screen 3a6fd8`: a screen of that colour (an sRGB hex code);
+- `--screen auto` (the default): the fork looks at a few frames across the clip, decides between green and blue, and
+  prints its choice. It stops with an error if the clip is not clearly one or the other.
 
 ```
-python infer.py \
-  --input shot.mp4 \
-  --output_dir out_full_hint_no_carry \
-  --hint_video hint_matte_video.mp4 \
-  --hint_quality 0.95 \
-  --no_carry_hint
+python infer.py --input bluescreen.mp4 --output_dir out --fit square --hint key --screen blue
 ```
 
-Use this when the hint video is authoritative and you do not want the model's
-previous-window predictions to feed back as hints.
+The key marks everything that is not screen-coloured as subject, so in wide studio shots the walls, light stands and
+rigging around the screen are part of the hint. On real footage CK2 gave nearly the same matte with the key as with no
+hint, so the default (`--hint none`) works for such shots too. With either, the model also tries to remove the
+background beyond the coloured screen, such as walls and ceiling, and usually does it well; equipment such as light
+stands and rigging is kept as foreground on purpose. A rough matte of the subject with `--hint video` (a garbage
+matte; `--hint_grow` loosens it) tells the model what to leave out.
 
-Tradeoffs:
+CK2's hint carry, as in upstream, feeds the model's own matte back in as the hint for the next part of the clip. With
+`--hint key` it is off, because the key is already on every frame; `--carry_hint` turns it on. It stays on for the
+other modes.
 
-- More literal use of the provided hint video.
-- Avoids feedback from an imperfect carried prediction.
-- Gives up one of the temporal stabilization mechanisms used by the default
-  setup.
-
-## Hint Quality
-
-`--hint_quality` tells the model how much to trust an explicit hint. It does not
-change the hint image itself; it changes the conditioning value supplied to the
-model.
-
-Practical values:
-
-- `0.95`: high-quality matte or artist-provided hint.
-- `0.75`: rough but useful automated hint.
-- `0.50` or below: loose hint, weak scribble-like mask, or unreliable source.
-
-For carried Hann hints, use `--carry_hint_quality`. The default is `0.95`.
+**Your own matte** (`first-frame` or `video`) can be edited before use, at its own resolution:
+`--hint_invert` (white must be the subject), `--hint_grow 4` / `--hint_grow -4` (grow or shrink by pixels),
+`--hint_blur 2` (Gaussian blur, sigma in pixels).
 
 ```
-python infer.py \
-  --input shot.mp4 \
-  --output_dir out_frame1_hint \
-  --hint_first_frame frame_0001_matte.png \
-  --hint_quality 0.95 \
-  --carry_hint_quality 0.95
+python infer.py --input shot.mp4 --output_dir out --fit square --hint video --hint_video roto/ --hint_grow -3 --hint_blur 1.5
 ```
 
-If a Hann window has no hints at all, the model receives the no-hint signal and
-is asked to decide the subject. If a window has at least one hinted frame,
-unhinted frames in that same window receive quality zero, meaning "there is a
-hinted subject in this window, but this frame does not have its own explicit
-hint."
+`--outputs hint` writes the hint the model got, after your edits, so you can check it.
 
-## Hann Windows
+### `--outputs`
 
-Stage 1 runs on overlapping temporal windows and combines its hidden states with
-a Hann-style taper. Stage 2 then streams the final full-resolution predictions
-from those combined hidden states.
+What to write, one or more of (default `alpha fg`):
 
-By default the window size is chosen automatically for each clip from the
-free memory on your GPU and the clip's resolution, using the largest window
-that fits (from `80/40` down to a single frame). The chosen values are printed at the start of the
-run and saved in the settings log. To set them yourself:
+- `alpha`: the matte, a greyscale image. White is the subject, black the background, grey partly see-through
+  (hair, motion blur).
+- `fg`: the subject's colour, without transparency. Around the subject it holds whatever colour the model guessed,
+  so it is used together with the matte.
+- `cutout`: `fg` with the matte attached as its transparency (RGBA, straight colour), ready to put over a new
+  background.
+- `checker`: the subject over a checkerboard, to look at the key.
+- `hint`: the hint the model got (see `--hint` above).
 
-```
---hann_chunk 80 --hann_stride 40
-```
+### `--respill`
 
-Passing `--hann_chunk` or `--low_vram` turns automatic selection off.
+One or more colours, all from the same pass:
 
-What the settings mean:
+| Value | Light |
+|---|---|
+| `auto` (default) | A, the despilled foreground |
+| `black` | N, the screen's light removed |
+| `grey` / `gray` | G, the screen's light turned neutral grey |
+| `ff8800`, `ff8800@0.5` | the hue and saturation of that sRGB colour (decoded to linear first), at strength 1 or the given strength |
+| `1,0.25,0.1` | the light `m` itself, linear RGB |
+| `hsk:0.6,0.8,1` | hue and saturation (0 to 1) and strength |
 
-- `hann_chunk`: number of frames processed together by stage 1.
-- `hann_stride`: distance between consecutive stage-1 windows.
-- `80/40`: 50 percent overlap, the high-context maximum for a high-memory
-  workstation GPU.
-- `8/4`: lower VRAM and shorter temporal context, sometimes useful for memory
-  pressure or quick testing.
-- `1/1`: no stage-1 temporal window at all; each frame is keyed on its own.
-  The lowest-memory setting.
-- `48/24` or `24/12`: smaller alternatives if `80/40` is too heavy on a
-  particular machine.
-- Larger windows: often better temporal continuity, higher peak VRAM, more
-  latency.
-- Smaller windows: lower peak VRAM, weaker long-range temporal consistency.
-- `96/48` was not stable at native 4K on the tested 96 GB card; `80/40`
-  completed but used most of the available VRAM.
+A hex colour gives hue and saturation only: its brightness is ignored, so `ff0000` and `800000` are the same light,
+and `000000` is refused (use `black`). Write hex colours without the `#`: in bash an unquoted `#` starts a comment,
+and Windows' cmd keeps the quotes that would protect it, which makes the colour invalid. Strength is the light's
+luminance relative to the screen's.
 
-Example:
+The models were trained on lights of moderate strength. When a colour goes beyond that, the fork warns and tells you
+the strongest setting the models were trained for. Saturated colours go beyond it sooner: pure red or pure blue
+already does at strength 1.
+
+Every chosen output (`fg`, `cutout`, `checker`) is written once per colour: `auto` keeps upstream's names
+(`<clip>_fg`), the others get the colour in the name (`<clip>_fg_black`, `<clip>_cutout_ff8800_s0.5`). The matte is the
+same for all colours and is written once.
 
 ```
-python infer.py \
-  --input shot.mp4 \
-  --output_dir out_window_8 \
-  --hann_chunk 8 \
-  --hann_stride 4
+python infer.py --input shot.mp4 --output_dir out --fit square --respill auto black grey ffa040 hsk:0.6,0.8,1
 ```
 
-## Outputs
+A colour that matches the new background lights the subject's edges and reflections like that background:
 
-Default outputs are `alpha` and `fg`.
+![A woman in a shiny black coat, seen from behind on a green screen, then on a warm and on a cool background: each first with the despilled foreground, then with a respill colour that matches the background, which shows in the coat's reflections](docs/despill_then_relight.png)
 
-Available output choices:
+<sub>Footage: "Embassy Shootout", one of Hollywood Camera Work's
+[free green screen plates](https://www.hollywoodcamerawork.com/green-screen-plates.html).</sub>
 
-- `alpha`: matte preview.
-- `fg`: raw foreground RGB prediction preview.
-- `checker`: predicted foreground composited over a checkerboard with customizable despill applied.
-- `cutout`: predicted foreground multiplied by predicted alpha (un-premultiplied straight color, despilled).
+Upstream applies its own despill (`--despill_strength`, 0.5) to `cutout` and `checker`. The fork's models are
+despilled already, so it is fixed at 0 for them (a non-zero value is refused); the stock weights keep upstream's 0.5.
 
-`raw_fg` and `foreground` are accepted aliases for `fg`.
+### `--save_parts` and `recolor.py`
 
-Select outputs explicitly:
-
-```
-python infer.py \
-  --input shot.mp4 \
-  --output_dir out_review \
-  --outputs alpha fg checker cutout
-```
-
-Performance note: each additional output requires more GPU rendering work and
-more ffmpeg encoding. For fastest normal use, keep the default `alpha fg`. Add
-`checker` or `cutout` for review renders.
-
-### Despill Strength
-
-Use `--despill_strength` (value from `0.0` for no despill to `1.0` for full despill, defaults to `0.5`) to configure the despill amount applied to the `checker` and `cutout` outputs.
+`--save_parts` also writes N, G and the matte as scene-linear EXR sequences (`<clip>_parts_N_exr`,
+`<clip>_parts_G_exr`, `<clip>_parts_alpha_exr`), whatever `--output_format` is. `recolor.py` then makes any colour
+from them without the network, with the same file names as `infer.py`. Video outputs get the clip's frame rate from
+the earlier run's `<clip>_settings.txt` (`--fps` sets another):
 
 ```
-python infer.py \
-  --input shot.mp4 \
-  --output_dir out_despill \
-  --outputs checker cutout \
-  --despill_strength 0.75
+python infer.py --input shot.mp4 --output_dir out --fit square --save_parts --output_format exr --exr_dtype float
+python recolor.py --parts out/shot --respill ff8800 hsk:0.6,0.8,1 --output_dir out/recolor --outputs fg cutout
 ```
 
-### Cutout Linear
+Parts saved with `--exr_dtype float` give the same result as running the network again. The default half-float parts
+are very slightly less precise.
 
-By default, the straight color for the `cutout` output is in sRGB color space. If you want to export the cutout as straight scene-linear RGB instead of sRGB (common for linear VFX compositing pipelines), pass:
+The guided launcher does the same. Answer yes to "Also save the N / G parts" in the first run. When you drop the same
+clip (or batch folder) on the launcher again, it finds the parts and offers new colours from them before anything
+else. It asks only for the colours, the outputs and the format, which default to the earlier run's. The new files go
+next to the earlier run's (`out_shot/shot_fg_ff8800`, ...). If you chose your own output folder, drop that folder
+instead of the clip.
 
-```
---cutout_linear
-```
+### Unsupported combinations
 
-`--stage2_batch` controls how many final-resolution frames are run and rendered
-together in stage 2. The default is `1`, which uses the least memory and was
-no slower than larger batches in our tests.
+Following upstream's rule, the fork never switches modes silently: every unsupported combination stops before
+anything loads, with a message saying what to do instead. For example, GreenFormer refuses `--hint none`,
+`--hint first-frame`, `--fit native`, `--hint_quality`, the carry options and CK2's memory options (`--hann_chunk`,
+`--low_vram`); the stock weights refuse respill colours and `--save_parts`.
 
-- Higher values use more VRAM in stage 2, most noticeably at 4K.
-- At 4K, stage 1 is usually the practical peak-memory path, so Hann window size
-  often matters more than `--stage2_batch`.
+## Models
 
-## HDR EXR Output
+| `--model` | Network | Trained at | Notes |
+|---|---|---|---|
+| `ck2-2048` | CorridorKey 2 + full-resolution refiner | 2048 × 2048 | the default for inputs with a side over 1024 px; the refiner also corrects the despill |
+| `ck2-1024` | CorridorKey 2 | 1024 × 1024 | the default for inputs up to 1024 × 1024 |
+| `gf-2048` | GreenFormer, the network of the original CorridorKey | 2048 × 2048 | `--arch gf`, inputs with a side over 1024 px |
+| `gf-1024` | GreenFormer | 1024 × 1024 | `--arch gf`, inputs up to 1024 × 1024 |
+| `stock` | upstream's CorridorKey 2 weights | any size | upstream's model as it is: a matte and a foreground, cleaned by upstream's own despill. It has no respill colours: `--respill` accepts only `auto`, and `--save_parts` is refused |
 
-By default, all outputs are ffmpeg-encoded preview videos. That path is
-display-referred: values are clipped to `[0, 1]` and quantized for video
-encoding (10-bit `yuv444p10le` x264 for `alpha`/`fg`/`checker`, ProRes 4444
-for `cutout`). HDR values above 1.0 do not survive the video path.
-
-For full HDR float output, pass:
-
-```
---output_format exr
-```
-
-Each selected output is then written as an OpenEXR image sequence in its own
-subdirectory of the output directory (e.g. `<clip>_fg_exr/fg_000000.exr`),
-instead of a video file:
-
-- `fg`, `cutout`, and `checker` color is unclamped scene-linear RGB. Values
-  above 1.0 and negative values predicted by the model are preserved.
-- `alpha` is a single-channel matte, clamped to `[0, 1]` (a matte is
-  display-independent coverage, not HDR data).
-- `cutout` is straight (un-premultiplied) linear RGB plus alpha in one RGBA
-  EXR. `--cutout_linear` is irrelevant here: EXR output is always scene-linear.
-- `--despill_strength` applies to `cutout` and `checker` as usual, computed in
-  linear light.
-
-EXR pixel type defaults to `half` (float16, the VFX interchange standard).
-Half cannot represent values above 65504, so half output is clamped to the
-finite float16 range to avoid `inf` pixels. For extreme HDR values or full
-float32 files, pass:
+`--arch ck2|gf` (default `ck2`) and `--size` pick among the first four. `--size` defaults to `auto`: the fork reads
+the input's dimensions and takes the 2048 model if its longer side is over 1024 pixels, the 1024 model if both sides
+are at most 1024 (it prints which and why). `--size 1024` or `--size 2048` overrides that. `--model` picks any
+entry of [`models.json`](models.json), the registry, and `--weights FILE` runs a weights file directly; neither
+combines with `--size`.
 
 ```
---exr_dtype float
+python infer.py --input shot_1080p.mp4 --output_dir out                 # ck2-2048 (longer side 1920 > 1024)
+python infer.py --input thumb_960x540/ --output_dir out --arch gf       # gf-1024 (both sides <= 1024)
+python infer.py --input shot_1080p.mp4 --output_dir out --size 1024     # ck2-1024, chosen explicitly
 ```
 
-Effective precision note: the network itself runs in bfloat16 (in the asinh
-HDR domain), which bounds output accuracy to roughly 1–2% relative error
-through most of the HDR range regardless of the EXR pixel type. `half` adds
-at most ~0.05% on top of that; `float` adds none.
+### Which model to choose
 
-Typical HDR round trip from linear EXR plates:
+Use CorridorKey 2, the default. It makes cleaner mattes, most of all on real footage and difficult shots:
 
-```
-python infer.py \
-  --input /path/to/linear_exr_frames \
-  --frame_dir_linear \
-  --frame_dir_fps 24 \
-  --output_format exr \
-  --outputs alpha fg cutout \
-  --output_dir out_hdr
-```
+- it often removes the studio around the screen (walls, ceiling, a green-lit set), which GreenFormer tends to keep
+  or leave half-transparent;
+- it keeps the colour of screen-coloured props, such as a green cup, where GreenFormer removes it;
+- it keeps HDR values above 1, works without any hint, and its matte is steadier from frame to frame.
 
-Note that `--frame_dir_linear` matters on the input side: without it, EXR
-frames are treated as display-coded and clipped to `[0, 1]` before the model
-sees them. The runtime prints a warning if EXR input is read without the flag.
-The ffmpeg encoding options below only apply to `--output_format video`.
+GreenFormer looked worse in practice, both on the training data and on the real footage it was tried on. It stays in
+the fork for experiments: working on it helped shape this fork's version of CorridorKey 2, and it may still have
+strengths that have not been noticed yet.
 
-## Video Encoding
+## Low-VRAM mode and the refiner
 
-Outputs are written through ffmpeg. Defaults:
+`ck2-2048`'s full-resolution refiner needs about 5 GB of extra GPU memory at 2048 × 2048 when it works on whole
+frames. In low-VRAM mode (`--low_vram`, or when the fork picks it for a GPU with little memory) the refiner works on
+each frame in strips instead. The result is the same, the model then needs no more memory than upstream's, and it
+costs about a second per frame. `--low_vram_refiner_stripe_pixels` sets the strip size (0 turns strips off).
 
-```
---ffmpeg_codec libx264 --crf 12 --preset medium --pix_fmt yuv444p10le
-```
+## Repeatable results
 
-Bit depth in the video path: frames are rendered in fp32 and piped to ffmpeg
-as 16-bit raw video. The x264 preview outputs default to 10-bit 4:4:4
-(`yuv444p10le`); pass `--pix_fmt yuv444p` if a playback target needs 8-bit
-H.264. The `cutout` output is always ProRes 4444 with alpha, encoded from
-10-bit input (decodes as 12-bit `yuva444p12le`). Video containers remain
-display-referred and clipped to [0, 1] — use `--output_format exr` for
-unclipped HDR.
+Running the same command twice gives exactly the same result, at no cost in speed or memory. Upstream's results
+change slightly from run to run; `--nondeterministic` restores that behaviour.
 
-Override these as needed for your pipeline. For example:
+## How colours are handled
 
-```
-python infer.py \
-  --input shot.mp4 \
-  --output_dir out_encoded \
-  --ffmpeg_codec libx264 \
-  --crf 10 \
-  --preset slow \
-  --pix_fmt yuv444p
-```
+All work happens in scene-linear light.
 
-## Long Clips And Low VRAM
+- Video files and PNG, JPG, TIFF and WebP frames are read as sRGB, as in upstream. EXR frames are read as
+  display-coded unless you pass `--frame_dir_linear`.
+- Frame folders may hold EXR, PNG, JPG, TIFF or WebP. 16-bit PNG and TIFF frames keep their full 16 bits.
+- Video files are read at 8 bits per channel. For a 10-bit video, convert it to a 16-bit PNG / TIFF or EXR sequence
+  first.
+- CorridorKey 2 keeps HDR values above 1. GreenFormer cannot output values above 1, and the fork warns when the input
+  goes above 1.
+- Every foreground is straight (not premultiplied).
+- `--fit square` resizes in linear light, both ways.
 
-You normally do not need to set anything here: with no memory flags,
-CorridorKey measures the free memory on your GPU and picks the Hann window and
-low-VRAM mode for each clip. As a guide, this is roughly what it selects
-(window as chunk/stride):
+## Upstream's documentation
 
-| GPU memory | 720p | 1080p | 1440p | 4K |
-|---|---|---|---|---|
-| 4 GB | 4/2 low-VRAM | 2/1 low-VRAM | 1/1 low-VRAM | not enough memory |
-| 6 GB | 24/12 low-VRAM | 8/4 low-VRAM | 4/2 low-VRAM | 2/1 low-VRAM |
-| 8 GB | 24/12 low-VRAM | 8/4 low-VRAM | 8/4 low-VRAM | 4/2 low-VRAM |
-| 12 GB | 80/40 low-VRAM | 24/12 low-VRAM | 8/4 | 8/4 low-VRAM |
-| 16 GB | 80/40 | 48/24 low-VRAM | 24/12 low-VRAM | 8/4 low-VRAM |
-| 24 GB | 80/40 | 48/24 | 48/24 low-VRAM | 8/4 |
-| 32 GB | 80/40 | 80/40 | 48/24 | 24/12 |
-| 48 GB | 80/40 | 80/40 | 80/40 | 48/24 low-VRAM |
+[Upstream's README](https://github.com/nikopueringer/CorridorKey2.0/blob/485f5e9ab759ead6138cc990776184b59d6ea971/README.md),
+at the version this fork is based on, also covers options this README leaves out, such as the memory window
+settings (`--hann_chunk`), EXR output (`--exr_dtype`), video encoding, frame folders and partial clips
+(`--num_frames`).
 
-On small cards it goes down to windows of only a few frames, or a single
-frame, which gives up temporal context in stage 1 to save memory. Results
-remain good, with somewhat less frame-to-frame consistency than larger windows.
+Its commands run upstream's stock weights; in this fork add `--model stock` to get them (the fork's own additions,
+such as repeatable results, stay on). Without it they run the fork's CK2 model chosen by `--size auto`, with
+`--fit square`, which refuses two of upstream's options: `--despill_strength`, as its foreground is despilled
+already, and `--model_scale`, which needs `--fit native`.
 
-These come from measurements on synthetic test clips; other software using the
-GPU reduces what is available. If you hit a CUDA out-of-memory error, pass
-`--low_vram` with a smaller `--hann_chunk` yourself.
+## Bugs and suggestions
 
-The normal path streams video and does not intentionally hold an entire long
-clip in RAM. To force low-VRAM mode yourself, add:
-
-```
-python infer.py \
-  --input long_shot.mp4 \
-  --output_dir out_low_vram \
-  --low_vram \
-  --temp_dir /path/with/free/space
-```
-
-Low-VRAM mode is exact staged inference:
-
-- RVM still runs chronologically through the clip with continuous recurrent
-  state.
-- C-RADIO and MoGe features are precomputed to temporary memmaps.
-- Stage 1 runs Hann windows.
-- Stage 2 streams final frames.
-
-Tradeoffs:
-
-- Lower peak VRAM.
-- More disk I/O and temporary storage.
-- Usually slower.
-- Use a temp directory with enough free space for feature memmaps.
-
-Advanced memory knobs:
-
-- `--low_vram_foundation_chunk`: number of frames per VFM precompute chunk.
-- `--low_vram_enc_frame_chunk`: stage-1 encoder frame chunking.
-- `--low_vram_mlp_chunk_tokens`: MLP token chunking.
-- `--low_vram_swin_window_batch`: Swin/window processing chunking.
-- `--low_vram_full_attn_query_chunk_tokens`: query chunking for full attention.
-
-Use the defaults unless you are actively tuning memory behavior.
-
-## Frame Directories
-
-`--input` can be a video file or a directory of frames. Frame directories are
-read in sorted filename order. Supported extensions are EXR, PNG, JPG, and JPEG.
-
-```
-python infer.py \
-  --input /path/to/frames \
-  --frame_dir_fps 24 \
-  --output_dir out_frames
-```
-
-Frame directories are treated as display-coded by default. If the incoming image sequence is scene-linear RGB (e.g. for linear EXR sequences), pass:
-
-```
---frame_dir_linear
-```
-
-Example:
-
-```
-python infer.py \
-  --input /path/to/linear_exr_frames \
-  --frame_dir_fps 24 \
-  --frame_dir_linear \
-  --output_dir out_exr
-```
-
-## Partial Clips
-
-For quick tests, process only part of a clip:
-
-```
-python infer.py \
-  --input shot.mp4 \
-  --output_dir out_test \
-  --num_frames 100 \
-  --start_mode middle
-```
-
-`--start_mode` choices:
-
-- `begin`: start from the first frame.
-- `middle`: take a centered segment.
-- `random_middle`: choose a deterministic random middle segment using `--seed`.
-
-## Input Color Handling
-
-The runtime does not inspect or convert color metadata. It uses a simple,
-explicit input contract:
-
-- Normal video files are decoded with OpenCV/ffmpeg into RGB values in `[0, 1]`
-  and treated as display-coded sRGB/Rec.709-like footage.
-- PNG/JPG frame directories are treated the same way: display-coded RGB in
-  `[0, 1]`.
-- Frame directories are also treated as display-coded by default.
-- If frames are already scene-linear RGB, pass `--frame_dir_linear`.
-
-For display-coded inputs, the runtime converts RGB to an internal scene-linear
-working value with the package gamma function, then applies the model's signed
-asinh HDR encoding. Model outputs are decoded back through the inverse path for
-video previews.
-
-For `--frame_dir_linear`, the incoming RGB values are passed as scene-linear
-values directly into the model's signed asinh encoding. This is the path to use
-for unclipped linear image sequence workflows (e.g. EXR sequences).
-
-The foundation models are different: C-RADIO, MoGe, and RVM receive SDR-style
-RGB proxies because those models expect normal image-like inputs. They do not
-receive unclipped HDR values.
-
-What this runtime does not currently do:
-
-- It does not automatically convert ACEScg, Rec.2020, LogC, S-Log, V-Log, PQ,
-  HLG, or camera-raw color spaces.
-- It does not use video color metadata to choose a transfer function or primary
-  matrix.
-- It does not preserve HDR values from ordinary encoded video containers unless
-  those values have already been converted into a supported frame input path.
-
-Practical guidance:
-
-- For ordinary sRGB/Rec.709-looking MP4/ProRes review footage, use the video
-  directly.
-- For linear EXR plates, use a frame directory and pass
-  `--frame_dir_linear`.
-- For Log, PQ/HLG, ACEScg, Rec.2020, or other managed-color sources, convert
-  upstream into either display-coded RGB for the video path or scene-linear RGB
-  frames for the linear path.
-
-## Brightness And Contrast Controls
-
-Leave these controls at default for standard inference:
-
-```
---linear_brightness 1.0
---linear_contrast 1.0
---linear_contrast_pivot 0.18
-```
-
-The brightness and contrast options apply an experimental linear-light adjustment
-after display-coded inputs have been converted to linear light and before the
-model's asinh encoding. The inverse adjustment is applied to the predicted
-foreground before writing preview outputs. These controls are useful for
-controlled tests, not for ordinary production use.
-
-## Failure Behavior
-
-The runtime intentionally does not silently switch modes. Missing weights,
-missing foundation assets, missing ffmpeg, unsupported inputs, and load
-mismatches raise errors instead of falling back to a different behavior.
-
-## Common Recipes
-
-No hint, fastest standard outputs:
-
-```
-python infer.py --input shot.mp4 --output_dir out_no_hint
-```
-
-First-frame hint with default carry:
-
-```
-python infer.py \
-  --input shot.mp4 \
-  --output_dir out_frame1 \
-  --hint_first_frame matte_frame_0001.png \
-  --hint_quality 0.95
-```
-
-Full hint video, trusting the provided hint on every pass:
-
-```
-python infer.py \
-  --input shot.mp4 \
-  --output_dir out_full_hint \
-  --hint_video hint.mp4 \
-  --hint_quality 0.95 \
-  --no_carry_hint
-```
-
-Review render with checker and cutout:
-
-```
-python infer.py \
-  --input shot.mp4 \
-  --output_dir out_review \
-  --hint_first_frame matte_frame_0001.png \
-  --outputs alpha fg checker cutout
-```
-
-Lower-memory 8-frame windows:
-
-```
-python infer.py \
-  --input shot.mp4 \
-  --output_dir out_lowmem_window \
-  --hint_first_frame matte_frame_0001.png \
-  --hann_chunk 8 \
-  --hann_stride 4
-```
+Report problems with this fork, its models or respill in this repository's
+[issues](https://github.com/davvoj/CorridorKeyDespill/issues), not upstream's: Corridor Digital does not maintain this
+fork. The [bug report form](https://github.com/davvoj/CorridorKeyDespill/issues/new?template=bug_report.yml) asks for
+the command, the console output, your GPU and the footage's resolution and format, and it takes a short piece of the
+footage: a couple of seconds as MP4 / MOV, a few frames as PNG or JPG, or zipped EXR / TIFF frames (up to 10 MB for a
+video or image, 25 MB for a zip), or a link to a larger file. Issues and their attachments are public, so attach only
+footage you are free to share. For a suggestion, [open a blank issue](https://github.com/davvoj/CorridorKeyDespill/issues/new).
 
 ## Licensing and Permissions
 
@@ -645,6 +338,12 @@ additional terms.
 
 ## Acknowledgements
 
+[CorridorKey 2.0](https://github.com/nikopueringer/CorridorKey2.0) is by Corridor Digital. Its model was designed
+and trained by Zachary Harris, in direct collaboration with Niko and Corridor Digital.
+
+This fork and its despill and respill models were created by David Vojáček ([davvoj](https://github.com/davvoj)). Full
+credits for the models are in their [model cards](docs/model_cards/).
+
 CorridorKey builds on three foundation models. Please go show their creators
 some support:
 
@@ -654,4 +353,18 @@ some support:
 - [RVM](https://github.com/google-deepmind/representations4d) by Google
   DeepMind, code under Apache 2.0 and weights under CC-BY 4.0
 
+The fork's GreenFormer models build on [Hiera](https://github.com/facebookresearch/hiera) by Meta, its image
+encoder: code under Apache 2.0, weights under CC BY-NC 4.0.
+
 Details are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Support
+
+This fork and its models are free and will stay free. If they are useful to you, you can support this work with a
+tip on Ko-fi. Tipping is optional and unlocks nothing: everything is available to everyone. Tips go to the fork's
+author, not to Corridor Digital.
+
+<a href="https://ko-fi.com/davvoj"><img src="https://storage.ko-fi.com/cdn/kofi2.png?v=3" height="36" alt="Buy me a coffee on Ko-fi"></a>
+
+Starring the repository on [GitHub](https://github.com/davvoj/CorridorKeyDespill) or sharing the results you get
+with it would also be hugely appreciated: both help more people find the project.

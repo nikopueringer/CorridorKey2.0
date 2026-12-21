@@ -37,3 +37,8 @@ tmp/
 # Local / studio-specific files
 path_mappings.json
 .claude/
+
+# corridorkey_respill: pictures for the README and docs are committed
+!docs/**/*.png
+!docs/**/*.jpg
+!docs/**/*.jpeg

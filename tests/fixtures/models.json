@@ -1,0 +1,65 @@
+{
+  "models": [
+    {
+      "id": "stock",
+      "arch": "ck2",
+      "size": null,
+      "kind": "stock",
+      "default": false,
+      "file": "weights/corridorkey_v2.safetensors",
+      "sha256": "c43596de98cc8866d577c8a9f9ea239acdf3f7a130ff24e25db4375a50590436",
+      "hint_quality": {
+        "key": 0.5,
+        "first-frame": 0.95,
+        "video": 0.95
+      },
+      "description": "Upstream CorridorKey 2.0 weights (matte + foreground, no respill)"
+    },
+    {
+      "id": "ck2-2048",
+      "arch": "ck2",
+      "size": 2048,
+      "default": true,
+      "file": "weights/ck2-2048.safetensors",
+      "sha256": "0a638512f06bc93757d8324b8b4b09201c8461396faa71ad89300501b4d6ad8b",
+      "description": "CorridorKey 2, trained at 2048, with the full-resolution refiner that also corrects the despill",
+      "hint_quality": {
+        "key": 0.5,
+        "video": 0.75,
+        "first-frame": 0.95
+      }
+    },
+    {
+      "id": "ck2-1024",
+      "arch": "ck2",
+      "size": 1024,
+      "default": true,
+      "file": "weights/ck2-1024.safetensors",
+      "sha256": "45d503b698616010f43f7aeb174d7966112bd9dad76c0b6ba7e87c38ef941906",
+      "description": "CorridorKey 2, trained at 1024",
+      "hint_quality": {
+        "key": 0.5,
+        "video": 0.75,
+        "first-frame": 0.95
+      }
+    },
+    {
+      "id": "gf-2048",
+      "arch": "gf",
+      "size": 2048,
+      "default": true,
+      "file": "weights/gf-2048.safetensors",
+      "sha256": "579eb718731ff239edb5b0fd44d28005309eabbfa30b5e67bcca932c8dc89a5f",
+      "description": "GreenFormer, trained at 2048"
+    },
+    {
+      "id": "gf-1024",
+      "arch": "gf",
+      "size": 1024,
+      "default": true,
+      "file": "weights/gf-1024.safetensors",
+      "sha256": "8e8d352099d2f16be40bd1088ffe22b81eb87bb1e1a77022a85eb0be278e15cc",
+      "description": "GreenFormer, trained at 1024"
+    }
+  ]
+}

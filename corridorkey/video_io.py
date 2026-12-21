@@ -30,6 +30,23 @@ class WriterConfig:
     threads: int = 2
 
 
+def find_ffmpeg(ffmpeg_bin: str = "ffmpeg") -> str:
+    """corridorkey_respill: the ffmpeg to use. An explicit --ffmpeg_bin, or `ffmpeg` on PATH, as upstream; failing
+    those, an ffmpeg installed into this Python environment (next to the interpreter, or `pip install imageio-ffmpeg`),
+    so a venv-only install works without activating the venv. Returns ffmpeg_bin unchanged when none is found."""
+    if ffmpeg_bin != "ffmpeg" or shutil.which(ffmpeg_bin):
+        return ffmpeg_bin
+    import sys
+    local = Path(sys.executable).parent / "ffmpeg"
+    if local.is_file() and os.access(local, os.X_OK):
+        return str(local)
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return ffmpeg_bin
+
+
 def require_ffmpeg(ffmpeg_bin: str) -> None:
     if shutil.which(ffmpeg_bin) is None:
         raise FileNotFoundError(
@@ -65,7 +82,7 @@ def raw_clip_name(path: str | os.PathLike) -> str:
 
 def frame_paths(frame_dir: str | os.PathLike) -> list[str]:
     paths: list[str] = []
-    for ext in ("*.exr", "*.png", "*.jpg", "*.jpeg"):
+    for ext in ("*.exr", "*.png", "*.jpg", "*.jpeg", "*.tif", "*.tiff", "*.webp"):  # corridorkey_respill: + TIFF, WebP
         paths.extend(glob.glob(os.path.join(str(frame_dir), ext)))
     return sorted(paths)
 
@@ -135,10 +152,13 @@ def read_image_rgb(path: str | os.PathLike):
         if img.ndim == 3:
             img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         return img
-    img = cv2.imread(path, cv2.IMREAD_COLOR)
+    # corridorkey_respill: IMREAD_ANYDEPTH keeps 16-bit PNG / TIFF at full precision (upstream read everything as
+    # 8-bit); 8-bit files read exactly as before (incl. the EXIF orientation IMREAD_COLOR applies)
+    img = cv2.imread(path, cv2.IMREAD_COLOR | cv2.IMREAD_ANYDEPTH)
     if img is None:
         raise FileNotFoundError(path)
-    return cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+    scale = {np.dtype(np.uint8): 255.0, np.dtype(np.uint16): 65535.0}.get(img.dtype, 1.0)
+    return cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.float32) / scale
 
 
 def read_hint_image(path: str | os.PathLike) -> np.ndarray:
@@ -297,6 +317,9 @@ def probe_frame_dir_meta(frame_dir: str, *, num_frames: int,
 
 
 def preprocess_video_frame_views(frame_bgr, meta: dict, *, need_model: bool):
+    if meta.get("resize_linear"):  # corridorkey_respill: --fit square, resized in linear light
+        from corridorkey_respill.fit import square_views, video_frame_linear
+        return square_views(video_frame_linear(frame_bgr), meta, need_model)
     h_out, w_out = meta["shape_hw"]
     h_model, w_model = meta["model_native_hw"]
     frame = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
@@ -325,6 +348,9 @@ def preprocess_frame_dir_path(path: str, meta: dict, *, need_model: bool):
     h_model, w_model = meta["model_native_hw"]
     display, linear = _read_frame_dir_views(
         path, exr_linear=bool(meta.get("exr_linear", False)))
+    if meta.get("resize_linear"):  # corridorkey_respill: --fit square, resized in linear light
+        from corridorkey_respill.fit import square_views
+        return square_views(np.asarray(linear, np.float32), meta, need_model)
     display = resize_hwc_lanczos(display, (h_model, w_model))
     linear = resize_hwc_lanczos(linear, (h_model, w_model))
     display, _ = center_pad_to_shape(np.clip(display, 0.0, 1.0), h_out, w_out)
@@ -454,7 +480,7 @@ def iter_frame_dir_chunks(frame_dir: str, meta: dict, *, chunk_size: int,
         yield t0, (torch.stack(model_list) if need_model else None), torch.stack(foundation_list)
 
 
-def preprocess_hint_frame(frame_bgr, meta: dict) -> torch.Tensor:
+def preprocess_hint_frame(frame_bgr, meta: dict, edit=None) -> torch.Tensor:
     h_out, w_out = meta["shape_hw"]
     h_model, w_model = meta["model_native_hw"]
     if frame_bgr is None:
@@ -469,6 +495,8 @@ def preprocess_hint_frame(frame_bgr, meta: dict) -> torch.Tensor:
         hint = hint.astype(np.float32) / 65535.0
     else:
         hint = hint.astype(np.float32)
+    if edit is not None:  # corridorkey_respill: matte edits at the matte's own resolution
+        hint = edit(hint)
     if hint.shape[:2] != (h_model, w_model):
         hint = cv2.resize(hint, (w_model, h_model),
                           interpolation=cv2.INTER_LANCZOS4)
@@ -476,12 +504,14 @@ def preprocess_hint_frame(frame_bgr, meta: dict) -> torch.Tensor:
     return torch.from_numpy(hint[None]).to(dtype=torch.bfloat16)
 
 
-def load_initial_hint_frame(path_or_dir: str, meta: dict) -> torch.Tensor:
+def load_initial_hint_frame(path_or_dir: str, meta: dict, edit=None) -> torch.Tensor:
     paths = frame_paths(path_or_dir) if os.path.isdir(path_or_dir) else [path_or_dir]
     paths = [p for p in paths if os.path.isfile(p)]
     if not paths:
         raise RuntimeError(f"No hint frame found at {path_or_dir}")
     hint = read_hint_image(paths[0])
+    if edit is not None:  # corridorkey_respill: matte edits at the matte's own resolution
+        hint = edit(hint)
     native_hw = meta["native_hw"]
     model_hw = meta["model_native_hw"]
     if hint.shape[:2] == native_hw and model_hw != native_hw:
@@ -500,9 +530,10 @@ def load_initial_hint_frame(path_or_dir: str, meta: dict) -> torch.Tensor:
 
 
 class SequentialHintVideoWindowReader:
-    def __init__(self, hint_video_path: str, meta: dict):
+    def __init__(self, hint_video_path: str, meta: dict, edit=None):
         self.hint_video_path = hint_video_path
         self.meta = meta
+        self.edit = edit
         self.cap = cv2.VideoCapture(hint_video_path)
         if not self.cap.isOpened():
             raise RuntimeError(f"Could not open hint video: {hint_video_path}")
@@ -530,7 +561,7 @@ class SequentialHintVideoWindowReader:
                 raise RuntimeError(
                     f"{self.hint_video_path}: failed decoding hint frame "
                     f"{self.start_frame + self.next_t}")
-            self.cache[self.next_t] = preprocess_hint_frame(frame, self.meta)
+            self.cache[self.next_t] = preprocess_hint_frame(frame, self.meta, self.edit)
             self.next_t += 1
 
     def window(self, t0: int, t1: int):
@@ -542,9 +573,10 @@ class SequentialHintVideoWindowReader:
 
 
 class SequentialHintFrameDirWindowReader:
-    def __init__(self, hint_dir_path: str, meta: dict):
+    def __init__(self, hint_dir_path: str, meta: dict, edit=None):
         self.hint_dir_path = hint_dir_path
         self.meta = meta
+        self.edit = edit
         self.paths = frame_paths(hint_dir_path)
         if len(self.paths) < int(meta["num_frames"]):
             raise RuntimeError(
@@ -559,7 +591,7 @@ class SequentialHintFrameDirWindowReader:
     def _read_until(self, t_end: int):
         while self.next_t < t_end:
             frame = cv2.imread(self.paths[self.next_t], cv2.IMREAD_UNCHANGED)
-            self.cache[self.next_t] = preprocess_hint_frame(frame, self.meta)
+            self.cache[self.next_t] = preprocess_hint_frame(frame, self.meta, self.edit)
             self.next_t += 1
 
     def window(self, t0: int, t1: int):
@@ -570,13 +602,13 @@ class SequentialHintFrameDirWindowReader:
         return hint
 
 
-def make_hint_reader(path: str | None, meta: dict):
+def make_hint_reader(path: str | None, meta: dict, edit=None):
     path = none_path(path)
     if path is None:
         return None
     if os.path.isdir(path):
-        return SequentialHintFrameDirWindowReader(path, meta)
-    return SequentialHintVideoWindowReader(path, meta)
+        return SequentialHintFrameDirWindowReader(path, meta, edit)
+    return SequentialHintVideoWindowReader(path, meta, edit)
 
 
 def window_starts(T_all: int, chunk: int, stride: int) -> list[int]:

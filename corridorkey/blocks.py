@@ -87,8 +87,11 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # corridorkey_respill: torch newer than 2.9.1 returns fp32 here under bf16 autocast, which breaks the
+        # Swin region-group attention (bf16 SDPA output into an fp32 buffer). Casting back restores 2.9.1's
+        # behaviour; on 2.9.1 the output already has x's dtype, so this changes nothing there.
         return F.rms_norm(x, self.normalized_shape,
-                           self.weight.to(x.dtype), self.eps)
+                           self.weight.to(x.dtype), self.eps).to(x.dtype)
 
 
 def icnr_init_(conv: nn.Conv2d, upscale_factor: int):
