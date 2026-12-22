@@ -29,6 +29,7 @@ from .video_io import (
     none_path,
     probe_frame_dir_meta,
     probe_video_meta,
+    resize_chw_lanczos,
     raw_clip_name,
     safe_remove,
     taper_weights,
@@ -587,9 +588,11 @@ def _crop_native_torch(x: torch.Tensor, meta: dict) -> torch.Tensor:
 def _resize_output_torch(x: torch.Tensor, meta: dict) -> torch.Tensor:
     if tuple(meta["model_native_hw"]) == tuple(meta["output_hw"]):
         return x
-    raise RuntimeError(
-        "optimized runtime render path requires native model_scale=1.0; "
-        "non-native scaling would need explicit Lanczos output rendering")
+    # Finish scaled renders on CPU, where the image writers consume them.
+    frames = x.detach().float().cpu().numpy()
+    return torch.from_numpy(np.stack([
+        resize_chw_lanczos(frame, meta["output_hw"]) for frame in frames
+    ]))
 
 
 def _linear_adjust_inverse_torch(linear: torch.Tensor, meta: dict) -> torch.Tensor:
