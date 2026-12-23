@@ -96,6 +96,8 @@ def main():
                     help=("video: ffmpeg-encoded preview videos (display-"
                           "referred, clipped to [0,1]). exr: unclamped scene-"
                           "linear OpenEXR image sequences (full HDR float)."))
+    ap.add_argument("--exr_compression", choices=("zip", "piz", "none"), default="zip",
+                    help="Lossless compression for EXR output. Default: zip.")
     ap.add_argument("--exr_dtype", choices=("half", "float"), default="half",
                     help="EXR pixel type for --output_format exr. Default: half.")
     ap.add_argument("--ffmpeg_bin", default="ffmpeg")
@@ -165,6 +167,7 @@ def main():
         despill_strength=args.despill_strength,
         output_format=args.output_format,
         exr_dtype=args.exr_dtype,
+        exr_compression=args.exr_compression,
     )
     model = load_model(paths, device="cuda")
     run_inference(
