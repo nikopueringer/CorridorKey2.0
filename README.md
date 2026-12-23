@@ -353,6 +353,10 @@ HDR domain), which bounds output accuracy to roughly 1–2% relative error
 through most of the HDR range regardless of the EXR pixel type. `half` adds
 at most ~0.05% on top of that; `float` adds none.
 
+EXR output uses ZIP compression by default. Use `--exr_compression piz`
+for lossless PIZ compression or `--exr_compression none` for uncompressed
+files. All three options preserve the pixel values of the selected EXR type.
+
 Typical HDR round trip from linear EXR plates:
 
 ```

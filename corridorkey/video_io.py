@@ -711,7 +711,14 @@ class ExrSequenceWriter:
 
     def __init__(self, dir_path: str, fps: float, size: tuple[int, int], *,
                  channels: int = 3, dtype: str = "half", maxsize: int = 2,
-                 frame_name: str = "frame"):
+                 frame_name: str = "frame", compression: str = "zip"):
+        compression_types = {
+            "zip": cv2.IMWRITE_EXR_COMPRESSION_ZIP,
+            "piz": cv2.IMWRITE_EXR_COMPRESSION_PIZ,
+            "none": cv2.IMWRITE_EXR_COMPRESSION_NO,
+        }
+        if compression not in compression_types:
+            raise ValueError(f"Unknown EXR compression: {compression!r}")
         if dtype not in ("half", "float"):
             raise ValueError(f"exr dtype must be 'half' or 'float', got {dtype!r}")
         self.dir_path = str(dir_path)
@@ -724,7 +731,7 @@ class ExrSequenceWriter:
         self.clamp_half = dtype == "half"
         self.imwrite_params = [
             cv2.IMWRITE_EXR_TYPE, exr_type,
-            cv2.IMWRITE_EXR_COMPRESSION, cv2.IMWRITE_EXR_COMPRESSION_ZIP,
+            cv2.IMWRITE_EXR_COMPRESSION, compression_types[compression],
         ]
         os.makedirs(self.dir_path, exist_ok=True)
         self.frame_idx = 0
